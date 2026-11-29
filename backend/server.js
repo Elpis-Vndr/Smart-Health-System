@@ -4,9 +4,17 @@ import path from "path";
 import { fileURLToPath } from "url";
 import pg from "pg";
 import dotenv from "dotenv";
-import fs from "fs/promises";
 import nodemailer from "nodemailer";
 import twilio from "twilio";
+import {
+  connect as connectStore,
+  close as closeStore,
+  isRedisEnabled,
+  mutateJson as mutateStoredJson,
+  readJson as readStoredJson,
+  storageStatus,
+  writeJson as writeStoredJson,
+} from "./store.js";
 
 dotenv.config();
 
@@ -92,25 +100,45 @@ const appointmentsFile = jsonPath("appointments.json");
 const slotsFile = jsonPath("availability_slots.json");
 const profilesFile = jsonPath("user_profiles.json");
 
+// Storage is delegated to ./store.js, which uses Redis when REDIS_URL is set
+// and falls back to the JSON files in this directory otherwise.
 async function readJson(filePath, fallbackValue) {
-  try {
-    const raw = await fs.readFile(filePath, "utf8");
-    return JSON.parse(raw);
-  } catch {
-    return fallbackValue;
-  }
+  return readStoredJson(filePath, fallbackValue);
 }
 
 async function writeJson(filePath, data) {
   try {
-    await fs.writeFile(filePath, JSON.stringify(data, null, 2), "utf8");
+    await writeStoredJson(filePath, data);
     console.log(
-      `[DEBUG] Successfully wrote ${filePath} with ${Array.isArray(data) ? data.length : "object"} items`,
+      `[DEBUG] Successfully wrote ${path.basename(filePath)} with ${Array.isArray(data) ? data.length : "object"} items`,
     );
   } catch (error) {
     console.error(`[ERROR] Failed to write ${filePath}:`, error);
     throw error;
   }
+}
+
+// Atomic read-modify-write for a document. The mutator must be free of side
+// effects because it can run more than once under write contention.
+async function mutateJson(filePath, fallbackValue, mutator) {
+  return mutateStoredJson(filePath, fallbackValue, mutator);
+}
+
+// Thrown from inside a mutation to abort it and answer with a given status.
+class HttpError extends Error {
+  constructor(status, body) {
+    super((body && body.error) || "Request failed");
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function sendHttpError(res, error) {
+  if (error instanceof HttpError) {
+    res.status(error.status).json(error.body);
+    return true;
+  }
+  return false;
 }
 
 function nextId(items) {
@@ -584,11 +612,11 @@ app.delete("/api/admin/specialists/:id", checkAuth, async (req, res) => {
     );
     await writeJson(specialistsFile, filtered);
 
-    const appointments = await readJson(appointmentsFile, []);
-    const apFiltered = appointments.filter(
-      (a) => String(a.specialist_id) !== String(req.params.id),
-    );
-    await writeJson(appointmentsFile, apFiltered);
+    await mutateJson(appointmentsFile, [], (appointments) => ({
+      write: (Array.isArray(appointments) ? appointments : []).filter(
+        (a) => String(a.specialist_id) !== String(req.params.id),
+      ),
+    }));
     return res.json({ success: true });
   }
   await pool.query("DELETE FROM appointments WHERE specialist_id = $1", [
@@ -757,50 +785,62 @@ app.post("/api/appointments", checkAuth, async (req, res) => {
         .json({ error: "Requested time is outside the available slot." });
     }
 
-    // Check for time overlaps on the same date (not tied to slot_id)
-    const overlaps = appointments.find(
-      (a) =>
-        String(a.specialist_id) === String(specialist_id) &&
-        a.appointment_date === date &&
-        a.status !== "rejected" &&
-        // overlap check: two ranges overlap if max(start1, start2) < min(end1, end2)
-        Math.max(startMins, timeToMinutes(a.appointment_time)) <
-          Math.min(
-            endMins,
-            timeToMinutes(a.appointment_end_time || a.appointment_time),
-          ),
-    );
-    if (overlaps) {
-      return res
-        .status(400)
-        .json({
-          error: "Requested time overlaps an existing booking on this date.",
-        });
-    }
-
     const profiles = await readJson(profilesFile, []);
     const userProfile = profiles.find(
       (p) => String(p.user_id) === String(req.user.id),
     );
 
-    const apt = {
-      id: nextId(appointments),
-      customer_id: req.user.id,
-      specialist_id,
-      appointment_date: date,
-      appointment_time: time,
-      appointment_end_time: end_time,
-      slot_id: slot_id || null,
-      status: "pending",
-      specialist_name: specialist.name,
-      description: description || null,
-      email: req.user.email,
-      phone_number: phone_number || userProfile?.phoneNumber || "",
-      reminder_sent: false,
-    };
-    appointments.push(apt);
-    await writeJson(appointmentsFile, appointments);
-    return res.json(apt);
+    // The overlap check and the insert run inside one atomic mutation, so two
+    // concurrent bookings can neither both pass the check nor overwrite each
+    // other's appointment.
+    try {
+      const apt = await mutateJson(appointmentsFile, [], (rawAppointments) => {
+        const appointments = normalizeAppointments(rawAppointments);
+
+        // Check for time overlaps on the same date (not tied to slot_id)
+        const overlaps = appointments.find(
+          (a) =>
+            String(a.specialist_id) === String(specialist_id) &&
+            a.appointment_date === date &&
+            a.status !== "rejected" &&
+            // overlap check: two ranges overlap if max(start1, start2) < min(end1, end2)
+            Math.max(startMins, timeToMinutes(a.appointment_time)) <
+              Math.min(
+                endMins,
+                timeToMinutes(a.appointment_end_time || a.appointment_time),
+              ),
+        );
+        if (overlaps) {
+          throw new HttpError(400, {
+            error: "Requested time overlaps an existing booking on this date.",
+          });
+        }
+
+        const created = {
+          id: nextId(appointments),
+          customer_id: req.user.id,
+          specialist_id,
+          appointment_date: date,
+          appointment_time: time,
+          appointment_end_time: end_time,
+          slot_id: slot_id || null,
+          status: "pending",
+          specialist_name: specialist.name,
+          description: description || null,
+          email: req.user.email,
+          phone_number: phone_number || userProfile?.phoneNumber || "",
+          reminder_sent: false,
+        };
+        appointments.push(created);
+        return { write: appointments, result: created };
+      });
+
+      return res.json(apt);
+    } catch (error) {
+      if (sendHttpError(res, error)) return;
+      console.error("[BOOKING] Error creating appointment:", error);
+      return res.status(500).json({ error: "Failed to create appointment" });
+    }
   }
 
   // Check for time overlaps on the same date (database mode)
@@ -1160,92 +1200,68 @@ app.patch("/api/appointments/:id", checkAuth, async (req, res) => {
       await writeJson(slotsFile, other.concat(nextSlots));
     }
 
-    // CRITICAL: Re-read the file fresh right before writing to avoid race conditions
-    const freshRawAppointments = await readJson(appointmentsFile, []);
-    const freshAppointments = normalizeAppointments(freshRawAppointments);
-    const freshIdx = freshAppointments.findIndex(
-      (a) => String(a.id) === String(req.params.id),
-    );
+    // The lookup, the field updates and the write run inside one atomic
+    // mutation. Re-reading first is not enough: a booking that lands between
+    // the read and the write would still be clobbered by the stale array.
+    try {
+      const saved = await mutateJson(
+        appointmentsFile,
+        [],
+        (rawAppointments) => {
+          const freshAppointments = normalizeAppointments(rawAppointments);
+          const freshIdx = freshAppointments.findIndex(
+            (a) => String(a.id) === String(req.params.id),
+          );
+          if (freshIdx === -1) {
+            throw new HttpError(404, { error: "Not found" });
+          }
 
-    if (freshIdx >= 0) {
-      // CRITICAL: Use the status parameter directly, not finalStatus (which was calculated from old data)
-      const newStatus =
-        status !== undefined
-          ? String(status)
-          : freshAppointments[freshIdx].status;
+          const freshCurrent = freshAppointments[freshIdx];
+          freshAppointments[freshIdx] = {
+            ...freshCurrent,
+            status:
+              status !== undefined ? String(status) : freshCurrent.status,
+            change_request_details:
+              change_request_details !== undefined
+                ? change_request_details
+                : freshCurrent.change_request_details,
+            notes: shouldUpdateNotes
+              ? notes !== undefined
+                ? notes
+                : null
+              : freshCurrent.notes,
+            appointment_date:
+              appointment_date !== undefined
+                ? appointment_date
+                : freshCurrent.appointment_date,
+            appointment_time:
+              appointment_time !== undefined
+                ? appointment_time
+                : freshCurrent.appointment_time,
+            appointment_end_time:
+              appointment_end_time !== undefined
+                ? appointment_end_time
+                : freshCurrent.appointment_end_time,
+            slot_id: slot_id !== undefined ? slot_id : freshCurrent.slot_id,
+          };
 
-      // Update the fresh appointment with our changes
-      freshAppointments[freshIdx] = {
-        ...freshAppointments[freshIdx],
-        status: newStatus, // Use the status parameter directly
-        change_request_details:
-          change_request_details !== undefined
-            ? change_request_details
-            : freshAppointments[freshIdx].change_request_details,
-        notes: shouldUpdateNotes
-          ? notes !== undefined
-            ? notes
-            : null
-          : freshAppointments[freshIdx].notes,
-        appointment_date:
-          appointment_date !== undefined
-            ? appointment_date
-            : freshAppointments[freshIdx].appointment_date,
-        appointment_time:
-          appointment_time !== undefined
-            ? appointment_time
-            : freshAppointments[freshIdx].appointment_time,
-        appointment_end_time:
-          appointment_end_time !== undefined
-            ? appointment_end_time
-            : freshAppointments[freshIdx].appointment_end_time,
-        slot_id:
-          slot_id !== undefined ? slot_id : freshAppointments[freshIdx].slot_id,
-      };
+          // CRITICAL: Force status if rejecting (double-check)
+          if (status === "rejected") {
+            freshAppointments[freshIdx].status = "rejected";
+          }
 
-      // CRITICAL: Force status if rejecting (double-check)
-      if (status === "rejected") {
-        freshAppointments[freshIdx].status = "rejected";
-        console.log(
-          `[DEBUG] Force-set status to rejected in fresh data. Status param: ${status}, newStatus: ${newStatus}, final: ${freshAppointments[freshIdx].status}`,
-        );
-      } else {
-        console.log(
-          `[DEBUG] Updating fresh appointment. Status param: ${status}, newStatus: ${newStatus}, final: ${freshAppointments[freshIdx].status}`,
-        );
-      }
-
-      // Write the fresh data
-      console.log(
-        `[DEBUG] About to write appointments file. Array length: ${freshAppointments.length}`,
-      );
-      console.log(
-        `[DEBUG] Fresh appointment at index ${freshIdx} before write:`,
-        JSON.stringify(freshAppointments[freshIdx], null, 2),
+          return {
+            write: freshAppointments,
+            result: freshAppointments[freshIdx],
+          };
+        },
       );
 
-      try {
-        await writeJson(appointmentsFile, freshAppointments);
-        console.log(
-          `[DEBUG] Successfully wrote appointments file with ${freshAppointments.length} appointments`,
-        );
-      } catch (error) {
-        console.error(`[ERROR] Failed to write appointments file:`, error);
-        return res.status(500).json({ error: "Failed to save appointment" });
-      }
-
-      // Return the updated appointment
-      return res.json(freshAppointments[freshIdx]);
-    } else {
-      console.error(
-        `[ERROR] Appointment ${req.params.id} not found in fresh appointments array!`,
-      );
-      // Fallback to writing our local changes
-      if (status === "rejected") {
-        appointments[idx].status = "rejected";
-      }
-      await writeJson(appointmentsFile, appointments);
-      return res.json(appointments[idx]);
+      return res.json(saved);
+    } catch (error) {
+      if (sendHttpError(res, error)) return;
+      console.error("[ERROR] Failed to write appointments file:", error);
+      return res.status(500).json({ error: "Failed to save appointment" });
     }
   }
 
@@ -1361,8 +1377,25 @@ app.delete("/api/appointments/:id", checkAuth, async (req, res) => {
       await writeJson(slotsFile, other.concat(nextSlots));
     }
 
-    appointments.splice(idx, 1);
-    await writeJson(appointmentsFile, appointments);
+    // Remove atomically: writing back the array read above would also drop any
+    // booking that landed in the meantime.
+    try {
+      await mutateJson(appointmentsFile, [], (freshRaw) => {
+        const fresh = normalizeAppointments(freshRaw);
+        const freshIdx = fresh.findIndex(
+          (a) => String(a.id) === String(req.params.id),
+        );
+        if (freshIdx === -1) {
+          throw new HttpError(404, { error: "Not found" });
+        }
+        fresh.splice(freshIdx, 1);
+        return { write: fresh, result: true };
+      });
+    } catch (error) {
+      if (sendHttpError(res, error)) return;
+      console.error("[ERROR] Failed to delete appointment:", error);
+      return res.status(500).json({ error: "Failed to delete appointment" });
+    }
     return res.json({ success: true });
   }
   const result = await pool.query(
@@ -1485,17 +1518,19 @@ async function checkAndSendReminders() {
 
           // Update appointment if any reminders were sent
           if (updateNeeded) {
-            const allAppointments = await readJson(appointmentsFile, []);
-            const idx = allAppointments.findIndex(
-              (a) => String(a.id) === String(apt.id),
-            );
-            if (idx !== -1) {
-              allAppointments[idx] = {
-                ...allAppointments[idx],
-                ...updates,
-              };
-              await writeJson(appointmentsFile, allAppointments);
-            }
+            // Flag merge is atomic so a booking created while reminders were
+            // being sent is not lost when we write the array back.
+            await mutateJson(appointmentsFile, [], (allAppointments) => {
+              const fresh = Array.isArray(allAppointments)
+                ? allAppointments
+                : [];
+              const idx = fresh.findIndex(
+                (a) => String(a.id) === String(apt.id),
+              );
+              if (idx === -1) return {};
+              fresh[idx] = { ...fresh[idx], ...updates };
+              return { write: fresh, result: true };
+            });
           }
         } catch (error) {
           console.error(
@@ -1753,12 +1788,42 @@ app.get("/api/doctor/patients", checkAuth, async (req, res) => {
   }
 });
 
+// Container/orchestrator healthcheck. Reports which storage backend is live.
+app.get("/api/health", (req, res) => {
+  const status = storageStatus();
+  res.json({ ok: !status.redisConfigured || isRedisEnabled(), ...status });
+});
+
 // Serve static files and SPA catch-all AFTER all API routes
 app.use(express.static(path.join(__dirname, "../dist")));
 app.get("*", (req, res) => {
   res.sendFile(path.join(__dirname, "../dist/index.html"));
 });
 
-app.listen(PORT, "0.0.0.0", () =>
+// Refuse to start when Redis is configured but unreachable: silently falling
+// back to container-local files would mean accepting writes that vanish on the
+// next restart.
+try {
+  const usingRedis = await connectStore();
+  console.log(
+    usingRedis
+      ? "[store] using Redis"
+      : "[store] using local JSON files (no REDIS_URL configured)",
+  );
+} catch (error) {
+  console.error("[store] Redis connection failed:", error.message);
+  process.exit(1);
+}
+
+const server = app.listen(PORT, "0.0.0.0", () =>
   console.log(`✅ Server running on http://0.0.0.0:${PORT}`),
 );
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    console.log(`[shutdown] ${signal} received, closing connections`);
+    server.close();
+    await closeStore();
+    process.exit(0);
+  });
+}
