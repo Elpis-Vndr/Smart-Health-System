@@ -23,8 +23,25 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # --ignore-scripts skips the husky install, which is a developer-machine
+      # concern and unnecessary here.
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
   build:
     name: Build image
+    needs: test
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.repo.outputs.image }}

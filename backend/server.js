@@ -94,7 +94,10 @@ const __dirname = path.dirname(__filename);
 app.use(cors());
 app.use(express.json());
 
-const jsonPath = (name) => path.join(__dirname, name);
+// Test seam: tests point this at a temp directory so they never read or write
+// the committed JSON, which doubles as the seed for an empty Redis.
+const dataDir = process.env.SMARTHEALTH_DATA_DIR || __dirname;
+const jsonPath = (name) => path.join(dataDir, name);
 const specialistsFile = jsonPath("specialists.json");
 const appointmentsFile = jsonPath("appointments.json");
 const slotsFile = jsonPath("availability_slots.json");

@@ -4,6 +4,7 @@
 .gitignore
 node_modules
 dist
+backend/*.test.js
 *.log
 npm-debug.log*
 .env
