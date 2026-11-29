@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Reject AI attribution in commit messages. Logic lives in check-commit-msg.mjs.
+# This is a commit-msg hook rather than pre-commit because the message does not
+# exist yet when pre-commit runs.
+exec node "$(dirname "$0")/check-commit-msg.mjs" "$1"

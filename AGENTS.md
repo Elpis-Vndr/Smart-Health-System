@@ -7,6 +7,11 @@ Do not add AI attribution to commit messages.
 This means no `Generated with ...` footer, no `Co-Authored-By` trailers, and no
 similar attribution lines. End every commit message at its own final line.
 
+This is enforced by a husky `commit-msg` hook (`.husky/commit-msg`, logic in
+`.husky/check-commit-msg.mjs`), which rejects such messages. `git commit
+--no-verify` bypasses it for a one-off. Human `Co-Authored-By` trailers are
+allowed.
+
 ## Stack
 
 - Frontend: React (JSX) built with Vite, styles in `src/styles.css`
