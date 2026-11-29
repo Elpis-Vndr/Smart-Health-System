@@ -239,7 +239,7 @@ npm run build && npm run server
 
 ## 🧑‍💻 Authors
 
-**4BigGuy_s**
+**ElpisVndr**
 Built with ❤️ using React and Express.
 Developed for modern, digital-first healthcare management.
 
