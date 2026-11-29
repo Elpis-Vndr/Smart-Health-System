@@ -1,0 +1,22 @@
+# Keep the build context small and keep secrets/caches out of the image.
+
+.git
+.gitignore
+node_modules
+dist
+*.log
+npm-debug.log*
+.env
+.env.*
+!.env.example
+.husky
+.github
+.vscode
+.replit
+replit.md
+attached_assets
+Dockerfile
+docker-compose.yml
+README.md
+REMINDERS_SETUP.md
+LICENSE

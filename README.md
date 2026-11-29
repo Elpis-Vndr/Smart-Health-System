@@ -235,6 +235,69 @@ npm run build && npm run server
   node backend/server.js
   ```
 
+### 🐳 Docker (single image + Redis)
+
+The whole system — Express API and the built React app — ships as one image,
+with Redis as the datastore.
+
+```bash
+cp .env.example .env      # fill in the VITE_FIREBASE_* values
+docker compose up -d --build
+docker compose ps
+curl localhost:3000/api/health
+```
+
+`/api/health` reports which storage backend is live:
+
+```json
+{ "ok": true, "backend": "redis", "redisConfigured": true }
+```
+
+Things worth knowing:
+
+- **Firebase config is baked in at build time.** Vite inlines `VITE_FIREBASE_*`,
+  so those values are build args, not runtime env vars. Changing them requires
+  a rebuild (`docker compose up -d --build`).
+- **Redis stores each collection as one JSON document** under `smarthealth:*`
+  keys (`smarthealth:specialists.json`, and so on). On first boot against an
+  empty Redis, the committed JSON files in `backend/` seed it, so the app starts
+  with its existing specialists and slots.
+- **Data survives restarts** through the `redis-data` volume, with AOF enabled.
+- **Without `REDIS_URL`** the server falls back to the JSON files as before —
+  which is ephemeral inside a container.
+- **Postgres still works**: setting `USE_DATABASE=true` plus `DATABASE_URL`
+  takes precedence over both Redis and the files.
+- If Redis is configured but unreachable, the server **exits** rather than
+  silently writing to throwaway container files.
+
+#### CI/CD
+
+`.github/workflows/docker-build-deploy.yml` builds the image on every push and
+pull request, and pushes to GHCR (`ghcr.io/<owner>/<repo>`) on `main` and on
+version tags. Pull requests build but never push.
+
+Set these as **repository variables** (Settings → Secrets and variables →
+Actions → Variables) so they reach the image build:
+
+`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`,
+`VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`,
+`VITE_FIREBASE_APP_ID`
+
+Secrets with the same names are also accepted.
+
+Deployment is **skipped automatically** until you configure:
+
+| Name | Type | Meaning |
+| --- | --- | --- |
+| `DEPLOY_HOST` | secret | SSH host of the target server |
+| `DEPLOY_USER` | secret | SSH user |
+| `DEPLOY_SSH_KEY` | secret | private key with access to that host |
+| `DEPLOY_PATH` | variable | directory on the server containing `docker-compose.yml` |
+
+The server needs Docker installed and the repo checked out once (for
+`docker-compose.yml`). The workflow logs in to GHCR, pulls the new tag, and runs
+`docker compose up -d`.
+
 ---
 
 ## 🧑‍💻 Authors

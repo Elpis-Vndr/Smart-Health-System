@@ -1,0 +1,63 @@
+# Full stack: Express + built SPA in one image, Redis as the datastore.
+#
+#   docker compose up -d --build
+#
+# Compose reads a `.env` file in this directory for the ${VAR} interpolation
+# below (see .env.example). VITE_* values are build args because Vite inlines
+# them into the bundle; changing them requires a rebuild.
+
+services:
+  app:
+    build:
+      context: .
+      args:
+        VITE_FIREBASE_API_KEY: ${VITE_FIREBASE_API_KEY:-}
+        VITE_FIREBASE_AUTH_DOMAIN: ${VITE_FIREBASE_AUTH_DOMAIN:-}
+        VITE_FIREBASE_PROJECT_ID: ${VITE_FIREBASE_PROJECT_ID:-}
+        VITE_FIREBASE_STORAGE_BUCKET: ${VITE_FIREBASE_STORAGE_BUCKET:-}
+        VITE_FIREBASE_MESSAGING_SENDER_ID: ${VITE_FIREBASE_MESSAGING_SENDER_ID:-}
+        VITE_FIREBASE_APP_ID: ${VITE_FIREBASE_APP_ID:-}
+    # Locally this is built from source. On a server, set APP_IMAGE to the
+    # published tag (e.g. ghcr.io/owner/repo:latest) and `docker compose pull`
+    # instead of rebuilding.
+    image: ${APP_IMAGE:-smart-health-system:local}
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      NODE_ENV: production
+      REDIS_URL: redis://redis:6379
+      # Postgres stays available but off by default; Redis is the datastore.
+      USE_DATABASE: ${USE_DATABASE:-false}
+      DATABASE_URL: ${DATABASE_URL:-}
+      # Notifications (optional)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_PHONE_NUMBER: ${TWILIO_PHONE_NUMBER:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+    init: true
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # Append-only file keeps data across restarts; fsync every second is the
+    # usual durability/throughput tradeoff.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  redis-data:
