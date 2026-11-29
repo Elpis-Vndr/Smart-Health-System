@@ -1,0 +1,20 @@
+[
+  {
+    "id": "1",
+    "customer_id": "pt4kwREQaZeHLmgLIMnd2lwQqag2",
+    "specialist_id": "1",
+    "specialist_name": "Dr. Jones",
+    "appointment_date": "2026-01-26",
+    "appointment_time": "10:00",
+    "appointment_end_time": "16:00",
+    "slot_id": "1",
+    "status": "approved",
+    "change_request_details": null,
+    "notes": null,
+    "email": "example@example.com",
+    "description": null,
+    "phone_number": "",
+    "reminder_sent": false,
+    "dayof_reminder_sent": false
+  }
+]

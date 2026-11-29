@@ -1,0 +1,25 @@
+[
+  {
+    "id": "1",
+    "specialist_id": "1",
+    "slot_type": "weekdays",
+    "days": [
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday"
+    ],
+    "start_time": "09:00",
+    "end_time": "19:00"
+  },
+  {
+    "id": "2",
+    "specialist_id": "1",
+    "slot_type": "specific_date",
+    "days": [],
+    "start_time": "09:00",
+    "end_time": "11:00",
+    "specific_date": "2026-02-02"
+  }
+]
