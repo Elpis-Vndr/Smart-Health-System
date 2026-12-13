@@ -74,3 +74,14 @@ node_modules/
 
 # Ignore Google Cloud SDK files
 google-cloud-sdk/
+
+# SmartHealth runtime data (JSON storage mode). These hold personal and
+# medical data or session hashes and must never be committed.
+backend/users.json
+backend/user_profiles.json
+backend/sessions.json
+backend/doctor_assignments.json
+backend/medical_records.json
+backend/audit_log.json
+backend/notifications.json
+backend/*.tmp

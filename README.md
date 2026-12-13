@@ -16,24 +16,32 @@ It supports appointment scheduling, real-time status management, doctor availabi
 * Manage your personal profile (name, phone, etc.)
 * View appointment status and notes from admins
 
+### 🩺 For Doctors
+
+* Calendar of the appointments booked with them; approve or reject them
+* See and update health records **only for patients assigned to them**
+* Full history of every record entry (who changed what, and when)
+
 ### 🧑‍💼 For Administrators
 
 * **Admin Dashboard** with real-time management tools
-* Approve or reject patient appointment requests
-* Add, edit, or remove specialists
-* Set and modify doctor availability slots
-* Add admin notes for appointments
-* Promote other users to admin
-* View all appointments system-wide
+* Approve or reject patient appointment requests, add notes
+* Register doctors (with their login email) and set their availability
+* Register patients ahead of their first sign-in
+* Assign doctors to patients, and end assignments
+* Manage user accounts: deactivate, reactivate, grant or remove admin rights
+* Read the audit log of sign-ins, record access and changes
 
 ### 🧠 System Features
 
-* Dark/Light mode toggle (persistent via `localStorage`)
-* Firebase Authentication (login/logout)
-* RESTful API with both JSON-based and PostgreSQL storage
-* Robust validation and time-slot conflict prevention
-* Automatic merging and freeing of availability ranges
+* Firebase sign-in, verified on the server, exchanged for a server session
+  (HttpOnly cookie, CSRF protection, expiry, sign-in rate limit)
+* One permission table for every route, plus per-record checks
+* Audit log and in-app notifications
+* Three interchangeable storage modes: JSON files, Redis, PostgreSQL
+* Validation and double-booking prevention, safe under concurrent requests
 * Optional email/SMS reminders for upcoming appointments
+* Dark/Light mode toggle (persistent via `localStorage`)
 
 ---
 
@@ -43,8 +51,8 @@ It supports appointment scheduling, real-time status management, doctor availabi
 | ----------------- | -------------------------------------------- |
 | **Frontend**      | React + Vite                                 |
 | **Backend**       | Node.js + Express                            |
-| **Database**      | PostgreSQL *(optional)* or local JSON files  |
-| **Auth**          | Firebase                                     |
+| **Database**      | JSON files, Redis or PostgreSQL              |
+| **Auth**          | Firebase sign-in + server sessions           |
 | **Styling**       | CSS Variables + Inline Styles                |
 | **Notifications** | Email + SMS reminders                        |
 | **Deployment**    | Vercel (frontend) + Render/Railway (backend) |
@@ -56,47 +64,34 @@ It supports appointment scheduling, real-time status management, doctor availabi
 ```
 SmartHealthSystem/
 ├── backend/
-│   ├── appointments.json          # Stores all booked appointment data
-│   ├── availability_slots.json    # Stores time slot availability for each specialist
-│   ├── reminders.js               # Sends appointment reminders (email/SMS)
-│   ├── server.js                  # Express.js backend for API endpoints
-│   └── specialists.json           # Stores specialist details
-│
-├── dist/                          # Built frontend files (after running npm run build)
-│   ├── assets/
-│   └── index.html
+│   ├── server.js                  # Express API: every route, reminders, startup
+│   ├── auth.js                    # Verifies Firebase ID tokens (signature + claims)
+│   ├── session.js                 # Server sessions, cookies, CSRF, rate limiting
+│   ├── permissions.js             # Permission table and per-record access checks
+│   ├── repo/documents.js          # Users, patients, assignments, records, audit,
+│   │                              #   notifications, sessions in JSON files / Redis
+│   ├── repo/postgres.js           # The same, in PostgreSQL tables
+│   ├── schema.sql                 # Postgres schema, applied automatically at start
+│   ├── store.js                   # JSON-file / Redis document storage
+│   ├── reminders.js               # Email and SMS reminder templates
+│   ├── html.js                    # HTML escaping for outgoing emails
+│   ├── *.json                     # Seed data (specialists, slots, admins, ...)
+│   ├── api.test.js, store.test.js # Automated tests
+│   └── api-harness.js             # Test helpers (fake key server, signed tokens)
 │
 ├── src/
-│   ├── components/
-│   │   ├── AppointmentList.jsx    # Displays a list of booked appointments
-│   │   ├── BookingForm.jsx        # Patient booking form component
-│   │   ├── Footer.jsx             # Footer section
-│   │   ├── Hero.jsx               # Landing page hero section
-│   │   ├── Navbar.jsx             # Navigation bar (includes theme toggle)
-│   │
-│   ├── pages/
-│   │   ├── AdminPanel.jsx         # Admin dashboard and management UI
-│   │   ├── Dashboard.jsx          # Patient dashboard view
-│   │   ├── Home.jsx               # Homepage layout
-│   │   ├── Login.jsx              # Login page
-│   │   ├── Profile.jsx            # User profile page
-│   │
-│   ├── App.jsx                    # Main React component
+│   ├── api.js                     # Session sign-in/out and apiFetch (CSRF, renewal)
 │   ├── firebase.js                # Firebase configuration (uses .env)
-│   ├── main.jsx                   # React entry point (Vite mount)
-│   ├── styles.css                 # Global styles and themes
+│   ├── App.jsx, main.jsx          # Routes and entry point
+│   ├── components/                # Navbar, Notifications, AdminAccess, ...
+│   ├── pages/                     # Home, Login, Dashboard, Profile, Contact,
+│   │                              #   AdminPanel, DoctorDashboard
+│   └── styles.css                 # Global styles and themes
 │
-├── .env                           # Environment variables (Firebase keys, etc.)
-├── .gitignore                     # Files and folders ignored by Git
-├── firebase.json                  # Firebase hosting/deployment config (if used)
-├── index.html                     # Base HTML for the frontend
-├── LICENSE                        # Project license
-├── package.json                   # Node project configuration
-├── package-lock.json              # Dependency lock file
-├── README.md                      # Project documentation
-├── REMINDERS_SETUP.md             # Instructions for setting up reminder scripts
-└── vite.config.js                 # Vite configuration file
-
+├── dist/                          # Built front end (npm run build)
+├── Dockerfile, docker-compose.yml # Single image + Redis
+├── .env.example                   # Every setting, documented
+└── REMINDERS_SETUP.md             # Email/SMS reminder setup
 ```
 
 ---
@@ -134,16 +129,32 @@ VITE_FIREBASE_APP_ID=your_firebase_app_id
 
 ## 🧩 Running the Application
 
-The server is built with Frontend and Backend so run
+In your Firebase project, enable **Email/Password** (and optionally **Google**)
+sign-in, then put its web config in `.env` (copy `.env.example`). The server
+verifies sign-ins against `VITE_FIREBASE_PROJECT_ID` (or `FIREBASE_PROJECT_ID`).
+
+**One process (API + built app):**
 
 ```bash
-npm run build && npm run server
+npm run build && npm run server     # or: npm start
 ```
 
-Then in your browser open
+Then open **http://localhost:3000**.
 
-```
-localhost:5000
+**Development with hot reload:** run `npm run server` (API on port 3000) and,
+in a second terminal, `npm run dev`, then open **http://localhost:5000**.
+Vite forwards `/api` to port 3000.
+
+**First admin:** sign up with an email listed in `backend/admins.json` (or add
+yours there), then verify the email from the Profile page. Admin and doctor
+rights are only granted to verified email addresses. For a quick local demo
+you can set `ALLOW_UNVERIFIED_ROLE_EMAILS=true`; never do that in production.
+
+**Tests:** `npm test`. To also run the API tests against PostgreSQL, point
+`TEST_DATABASE_URL` at a server where the tests may create databases:
+
+```bash
+TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres npm test
 ```
 
 ---
@@ -158,40 +169,104 @@ SmartHealth includes a persistent dark/light theme toggle located in the **Navba
 
 ---
 
-## 🧑‍⚕️ API Overview
+## 🔒 Sign-in, Sessions and Permissions
 
-| Method     | Endpoint                     | Description                    |
-| ---------- | ---------------------------- | ------------------------------ |
-| **GET**    | `/api/appointments`          | Retrieve all appointments      |
-| **POST**   | `/api/appointments`          | Create a new appointment       |
-| **PATCH**  | `/api/appointments/:id`      | Update status, notes, or times |
-| **DELETE** | `/api/appointments/:id`      | Delete appointment             |
-| **GET**    | `/api/specialists`           | List all specialists           |
-| **PATCH**  | `/api/specialists/:id`       | Update specialist notes        |
-| **POST**   | `/api/admin/specialists`     | Add a new specialist           |
-| **DELETE** | `/api/admin/specialists/:id` | Remove a specialist            |
-| **POST**   | `/api/admin/promote`         | Promote a user to admin        |
-| **GET**    | `/api/user/profile`          | Get current user’s profile     |
-| **POST**   | `/api/user/profile`          | Update current user’s profile  |
+### Lifecycle
 
----
+1. The user signs in with Firebase in the browser.
+2. The browser sends the Firebase ID token once to `POST /api/session`.
+3. The server verifies the token: RS256 signature against Google's published
+   keys, audience and issuer for this Firebase project, expiry.
+4. The server creates its own session and returns it as a cookie:
+   `HttpOnly; Secure; SameSite=Strict; Path=/api`. Any session the browser
+   already had is destroyed first and a new random id is issued, so a session
+   id planted before sign-in is useless (session fixation).
+5. Each request loads the account (blocked if **deactivated**) and works out
+   the role: **admin** (verified email in the admin list), **doctor** (verified
+   email matches a doctor's login email) or **patient**.
+6. Every protected route checks a named permission, and record routes also
+   check the specific record (own record, or an actively assigned patient).
 
-## 🔒 Authentication Flow
+Sessions end after `SESSION_IDLE_MINUTES` (30) without activity and after
+`SESSION_ABSOLUTE_HOURS` (8) regardless. Activity renews the idle window; the
+browser re-establishes an expired session from the Firebase sign-in
+automatically. **Sign-out** (`DELETE /api/session`) deletes the session on the
+server. Deactivating an account deletes all of its sessions immediately.
 
-SmartHealth uses **Firebase Authentication**.
+Requests that change data must send the session's CSRF token in the
+`X-CSRF-Token` header (the front end does this in `src/api.js`). Sign-in
+attempts are limited per client IP (`LOGIN_RATE_MAX` per
+`LOGIN_RATE_WINDOW_MINUTES`). Sign-ins, failed sign-ins, logouts, record reads
+and changes, assignments and account changes are written to the audit log.
 
-* The user signs in or registers through Firebase UI.
-* Firebase passes the `uid` and `email` to the backend via headers:
+### Roles and permissions
 
-  ```
-  x-user-id: <firebase uid>
-  x-user-email: <user email>
-  ```
-* Backend validates user identity and assigns role:
+Defined once in `backend/permissions.js`.
 
-  * `admin`
-  * `customer` (default)
-* Admin users gain access to the Admin Dashboard.
+| Permission | Patient | Doctor | Admin |
+| --- | --- | --- | --- |
+| Book, view, cancel own appointments | Yes | Yes | Yes |
+| View own health record | Yes | Yes | Yes |
+| See own calendar, approve/reject own appointments | No | Yes | Yes (all) |
+| View assigned patients and their records | No | Yes, assigned only | Read-only, by policy\* |
+| Add medical information | No | Yes, assigned only | No, unless policy allows\* |
+| Register patients | No | No | Yes |
+| Register doctors, set availability | No | No | Yes |
+| Assign doctors to patients | No | No | Yes |
+| Manage user accounts (deactivate, admin rights) | No | No | Yes |
+| View audit log | No | No | Yes, can be limited\* |
+
+\* `ADMIN_CAN_VIEW_PATIENT_RECORDS` (default `true`),
+`ADMIN_CAN_EDIT_MEDICAL_RECORDS` (default `false`), `AUDIT_LOG_ADMINS`
+(comma-separated emails; empty means all admins).
+
+A doctor sees the appointments booked with them (to run their calendar), but
+health records only for patients an admin has assigned to them.
+
+### Data model
+
+| Entity | Holds | JSON/Redis | Postgres |
+| --- | --- | --- | --- |
+| Users | Firebase uid, email, account status, role, last sign-in | `users.json` | `users` |
+| Doctors | Name, specialty, login email, qualifications | `specialists.json` | `specialists` |
+| Patients | Name, phone, date of birth | `user_profiles.json` | `patients` |
+| Doctor assignments | Doctor, patient, status, who/when assigned and ended | `doctor_assignments.json` | `doctor_assignments` |
+| Medical records | Append-only entries by authorised doctors | `medical_records.json` | `medical_records` |
+| Appointments | Scheduling, status, notes | `appointments.json` | `appointments` |
+| Availability | Weekly, daily or single-date slots, holidays | `availability_slots.json` | `availability_slots` |
+| Audit log | Who did what to which record, when, from where | `audit_log.json` (newest 10,000) | `audit_log` (all) |
+| Notifications | Assignment and appointment updates | `notifications.json` | `notifications` |
+| Sessions | Hashed session id, CSRF token, timestamps | `sessions.json` | `sessions` |
+
+Postgres tables are created or extended automatically from
+`backend/schema.sql` when the server starts with `USE_DATABASE=true`; an old
+`health_statistics` table is copied into `medical_records` once. Runtime JSON
+files with personal data are git-ignored.
+
+### API Overview
+
+| Method | Endpoint | Who |
+| --- | --- | --- |
+| POST / GET / DELETE | `/api/session` | Sign in with a Firebase token / current session / sign out |
+| GET | `/api/user/role` | Signed in |
+| GET, POST | `/api/user/profile` | Own profile |
+| GET | `/api/specialists`, `/api/specialists/:id/slots` | Public (no doctor emails) |
+| PATCH | `/api/specialists/:id` | Admin, or the doctor for their own notes |
+| GET, POST, DELETE | `/api/admin/specialists[/:id]` | Admin |
+| POST, DELETE | `/api/admin/specialists/:id/slots`, `/api/admin/slots/:id` | Admin |
+| GET, POST | `/api/appointments` | Own (admin: all) / book |
+| PATCH, DELETE | `/api/appointments/:id` | Owner, the appointment's doctor, admin |
+| GET | `/api/doctor/appointments`, `/api/doctor/patients` | Doctor |
+| GET, POST | `/api/health-stats/:userId` | Record access rules above |
+| GET | `/api/patients/:userId/records` | Record history, same rules |
+| GET, POST | `/api/admin/users`, `/api/admin/users/:id/status` | Admin |
+| POST | `/api/admin/promote`, `/api/admin/demote` | Admin |
+| GET, POST | `/api/admin/patients` | Admin |
+| GET, POST | `/api/admin/assignments`, `/api/admin/assignments/:id/end` | Admin |
+| GET | `/api/admin/audit-log` | Admin |
+| GET, POST | `/api/notifications`, `/api/notifications/:id/read` | Own |
+| POST | `/api/contact` | Public |
+| GET | `/api/health` | Public health check |
 
 ---
 
@@ -202,33 +277,29 @@ SmartHealth uses **Firebase Authentication**.
 
    * Approves → status `approved`
    * Rejects → status `rejected`
-3. System updates slot availability automatically
-4. 24 hours before appointment, reminders are sent (email/SMS)
+3. Booked times are shown as taken when patients pick a slot; slots themselves
+   are never split or rewritten
+4. If a patient moves an approved appointment, it goes back to `pending`
+5. 24 hours and again 1 to 3 hours before an approved appointment, reminders
+   are sent (email/SMS), in every storage mode
 
 ---
 
 ## 📦 Deployment
 
-### Frontend (Vercel / Netlify)
+### Front end hosted separately (Vercel / Netlify / Firebase Hosting)
 
-Open server.js and comment out these two lines at the bottom:
-
-```js
-app.use(express.static(path.join(__dirname, "../dist")));
-app.get("*", (req, res) => {
-  res.sendFile(path.join(__dirname, "../dist/index.html"));
-});
-```
-
-Then run
-
-```bash
-npm run build && npm run server
-```
+Set `SERVE_STATIC=false` on the API server so it serves only `/api`. The
+front end calls `/api/...` on its own origin, and session cookies are
+`SameSite=Strict`, so the static host must forward `/api/*` to the API server
+(a rewrite or proxy rule), keeping the app and API on one site.
 
 ### Backend (Render / Railway)
 
-* Add `.env` with Firebase keys.
+* Set `FIREBASE_PROJECT_ID` (or the `VITE_FIREBASE_*` values) and the other
+  settings from `.env.example`.
+* Serve over HTTPS (session cookies are `Secure`) and set `TRUST_PROXY=1`
+  behind the platform's proxy.
 * Start command:
 
   ```bash
@@ -241,7 +312,7 @@ The whole system — Express API and the built React app — ships as one image,
 with Redis as the datastore.
 
 ```bash
-cp .env.example .env      # fill in the VITE_FIREBASE_* values
+cp .env.example .env      # fill in the VITE_FIREBASE_* values (and FIREBASE_PROJECT_ID)
 docker compose up -d --build
 docker compose ps
 curl localhost:3000/api/health
@@ -250,7 +321,7 @@ curl localhost:3000/api/health
 `/api/health` reports which storage backend is live:
 
 ```json
-{ "ok": true, "backend": "redis", "redisConfigured": true }
+{ "ok": true, "backend": "redis", "redisConfigured": true, "authConfigured": true }
 ```
 
 Things worth knowing:

@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { apiFetch } from '../api';
+import { sendVerificationEmail, refreshVerification } from '../firebase';
 
 export default function Profile({ user }) {
   const [displayName, setDisplayName] = useState('');
@@ -6,6 +8,28 @@ export default function Profile({ user }) {
   const [phoneNumber, setPhoneNumber] = useState('');
   const [healthStats, setHealthStats] = useState(null);
   const [loadingStats, setLoadingStats] = useState(true);
+  const [emailVerified, setEmailVerified] = useState(Boolean(user?.emailVerified));
+  const [verifyMessage, setVerifyMessage] = useState('');
+
+  const handleSendVerification = async () => {
+    try {
+      await sendVerificationEmail();
+      setVerifyMessage('Verification email sent. Click the link in it, then press "I have verified".');
+    } catch (err) {
+      setVerifyMessage(err.message);
+    }
+  };
+
+  const handleCheckVerification = async () => {
+    try {
+      const verified = await refreshVerification();
+      setEmailVerified(verified);
+      setVerifyMessage(verified ? 'Email verified.' : 'Not verified yet. Check your inbox for the link.');
+      if (verified) window.location.reload();
+    } catch (err) {
+      setVerifyMessage(err.message);
+    }
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -21,24 +45,17 @@ export default function Profile({ user }) {
       setDisplayName(defaultName);
       setPhoneNumber('');
       localStorage.setItem(key, JSON.stringify({ displayName: defaultName, photoDataUrl: '', phoneNumber: '' }));
-      fetch('/api/user/profile', {
+      apiFetch('/api/user/profile', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': user.uid,
-          'x-user-email': user.email
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ displayName: defaultName, phoneNumber: '' })
       }).catch(err => console.error('Error saving initial profile:', err));
     }
 
     // Fetch health statistics
-    fetch(`/api/health-stats/${user.uid}`, {
-      headers: {
-        'x-user-id': user.uid,
-        'x-user-email': user.email
-      }
-    })
+    apiFetch(`/api/health-stats/${user.uid}`)
     .then(res => res.json())
     .then(data => {
       setHealthStats(data);
@@ -60,12 +77,10 @@ export default function Profile({ user }) {
     
     // Also save to server
     try {
-      await fetch('/api/user/profile', {
+      await apiFetch('/api/user/profile', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': user.uid,
-          'x-user-email': user.email
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ displayName, phoneNumber })
       });
@@ -125,6 +140,16 @@ export default function Profile({ user }) {
           </div>
           <div style={{ fontSize: '0.875rem', color: 'var(--text-muted)' }}>
             <div>{user?.email}</div>
+            {!emailVerified && (
+              <div style={{ marginTop: '0.5rem' }}>
+                <div>Email not verified. Admin and doctor access needs a verified email.</div>
+                <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem', flexWrap: 'wrap' }}>
+                  <button type="button" onClick={handleSendVerification}>Send verification email</button>
+                  <button type="button" onClick={handleCheckVerification}>I have verified</button>
+                </div>
+                {verifyMessage && <div style={{ marginTop: '0.5rem' }}>{verifyMessage}</div>}
+              </div>
+            )}
           </div>
         </div>
 

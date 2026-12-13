@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { apiFetch } from '../api';
 
 export default function Navbar({ user }) {
   const [userRole, setUserRole] = useState(null);
@@ -7,20 +8,7 @@ export default function Navbar({ user }) {
   useEffect(() => {
     if (user) {
       setRoleChecked(false);
-      
-      if (user.email === 'admin@admin.com') {
-        setUserRole('admin');
-        setRoleChecked(true);
-        return;
-      }
-
-      fetch(`/api/user/role?t=${Date.now()}`, {
-        headers: { 
-          'x-user-id': user.uid, 
-          'x-user-email': user.email,
-          'Cache-Control': 'no-cache'
-        }
-      })
+      apiFetch('/api/user/role', { cache: 'no-store' })
       .then(res => res.json())
       .then(data => {
         console.log('Role check result:', data);
@@ -29,7 +17,7 @@ export default function Navbar({ user }) {
       })
       .catch((err) => {
         console.error('Role check error:', err);
-        setUserRole('customer');
+        setUserRole('patient');
         setRoleChecked(true);
       });
     } else {
@@ -39,8 +27,8 @@ export default function Navbar({ user }) {
   }, [user]);
 
   const handleLogout = async () => {
-    const { logout } = await import('../firebase');
-    await logout();
+    const { endSession } = await import('../api');
+    await endSession();
   };
 
   const toggleTheme = () => {

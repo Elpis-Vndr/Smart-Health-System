@@ -11,6 +11,8 @@ import DoctorDashboard from './pages/DoctorDashboard';
 import Profile from './pages/Profile';
 import Contact from './pages/Contact';
 import './styles.css';
+import { apiFetch, startSession, SessionError } from './api';
+import { logout } from './firebase';
 
 function ProtectedAdminRoute({ user, children }) {
   const [isAdmin, setIsAdmin] = useState(null);
@@ -20,18 +22,7 @@ function ProtectedAdminRoute({ user, children }) {
       setIsAdmin(false);
       return;
     }
-
-    if (user.email === 'admin@admin.com') {
-      setIsAdmin(true);
-      return;
-    }
-
-    fetch('/api/user/role', {
-      headers: { 
-        'x-user-id': user.uid, 
-        'x-user-email': user.email 
-      }
-    })
+    apiFetch('/api/user/role')
     .then(res => res.json())
     .then(data => setIsAdmin(data.role === 'admin'))
     .catch(() => setIsAdmin(false));
@@ -50,12 +41,7 @@ function ProtectedDoctorRoute({ user, children }) {
       return;
     }
 
-    fetch('/api/user/role', {
-      headers: { 
-        'x-user-id': user.uid, 
-        'x-user-email': user.email 
-      }
-    })
+    apiFetch('/api/user/role')
     .then(res => res.json())
     .then(data => setIsDoctor(data.role === 'doctor' || data.role === 'admin'))
     .catch(() => setIsDoctor(false));
@@ -68,11 +54,32 @@ function ProtectedDoctorRoute({ user, children }) {
 function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [sessionError, setSessionError] = useState('');
 
   useEffect(() => {
-    return onAuthStateChanged(auth, (u) => {
-      setUser(u);
-      setLoading(false);
+    return onAuthStateChanged(auth, async (u) => {
+      if (!u) {
+        setUser(null);
+        setLoading(false);
+        return;
+      }
+      // Firebase says who the user is; the server session is what the API
+      // trusts. Open it before showing any signed-in page.
+      try {
+        await startSession();
+        setSessionError('');
+        setUser(u);
+      } catch (err) {
+        setUser(null);
+        setSessionError(
+          err instanceof SessionError && err.code === 'ACCOUNT_DEACTIVATED'
+            ? 'This account has been deactivated. Please contact the clinic.'
+            : err.message || 'Could not sign in.'
+        );
+        await logout();
+      } finally {
+        setLoading(false);
+      }
     });
   }, []);
 
@@ -82,6 +89,9 @@ function App() {
     <Router>
       <Navbar user={user} />
       <div className="container">
+        {sessionError && (
+          <div className="card" style={{ marginTop: '1rem', color: '#ef4444' }}>{sessionError}</div>
+        )}
         <Routes>
           <Route path="/" element={<Home />} />
           <Route path="/login" element={user ? <Navigate to="/dashboard" /> : <Login />} />

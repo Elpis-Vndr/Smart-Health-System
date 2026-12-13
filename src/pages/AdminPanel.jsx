@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from 'react';
+import { apiFetch } from '../api';
+import AdminAccess from '../components/AdminAccess';
 
 export default function AdminPanel({ user }) {
   const [appointments, setAppointments] = useState([]);
@@ -18,24 +20,20 @@ export default function AdminPanel({ user }) {
   };
 
   useEffect(() => {
-    fetch('/api/appointments', {
-      headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
-    })
+    apiFetch('/api/appointments')
       .then(res => res.json())
       .then(setAppointments);
 
-    fetch('/api/specialists')
+    apiFetch('/api/admin/specialists')
       .then(res => res.json())
-      .then(setSpecialists);
+      .then(data => setSpecialists(Array.isArray(data) ? data : []));
   }, [user]);
 
   const updateStatus = (id, status) => {
-    fetch(`/api/appointments/${id}`, {
+    apiFetch(`/api/appointments/${id}`, {
       method: 'PATCH',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ status })
     }).then(() => {
@@ -48,12 +46,10 @@ export default function AdminPanel({ user }) {
     const currentNote = appointment?.notes || '';
     const note = prompt("Enter admin note for customer:", currentNote);
     if (note === null) return;
-    fetch(`/api/appointments/${id}`, {
+    apiFetch(`/api/appointments/${id}`, {
       method: 'PATCH',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ notes: note })
     })
@@ -70,12 +66,10 @@ export default function AdminPanel({ user }) {
   const updateSpecialistNotes = (id) => {
     const notes = prompt("Update availability notes for this doctor:");
     if (notes === null) return;
-    fetch(`/api/specialists/${id}`, {
+    apiFetch(`/api/specialists/${id}`, {
       method: 'PATCH',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ availability_notes: notes })
     }).then(() => {
@@ -85,12 +79,9 @@ export default function AdminPanel({ user }) {
 
   const deleteSpecialist = (id) => {
     if (!window.confirm("Are you sure you want to remove this specialist? All their appointments will also be deleted.")) return;
-    fetch(`/api/admin/specialists/${id}`, {
+    apiFetch(`/api/admin/specialists/${id}`, {
       method: 'DELETE',
-      headers: { 
-        'x-user-id': user.uid,
-        'x-user-email': user.email
-      }
+      
     }).then(() => {
       setSpecialists(specialists.filter(s => s.id !== id));
     });
@@ -101,12 +92,10 @@ export default function AdminPanel({ user }) {
     const email = prompt("Enter the email of the user you want to make an admin:");
     if (!email) return;
     
-    fetch('/api/admin/promote', {
+    apiFetch('/api/admin/promote', {
       method: 'POST',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ email })
     })
@@ -121,12 +110,10 @@ export default function AdminPanel({ user }) {
     e.preventDefault();
     if (!newSpecialist.name || !newSpecialist.specialty) return;
     
-    fetch('/api/admin/specialists', {
+    apiFetch('/api/admin/specialists', {
       method: 'POST',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify(newSpecialist)
     })
@@ -189,7 +176,7 @@ export default function AdminPanel({ user }) {
   };
 
   const fetchSlots = (specialistId) => {
-    fetch(`/api/specialists/${specialistId}/slots`)
+    apiFetch(`/api/specialists/${specialistId}/slots`)
       .then(res => res.json())
       .then(setSlots);
     setSelectedSpecialistSlots(specialistId);
@@ -206,9 +193,9 @@ export default function AdminPanel({ user }) {
       alert('Please select at least one day');
       return;
     }
-    fetch(`/api/admin/specialists/${selectedSpecialistSlots}/slots`, {
+    apiFetch(`/api/admin/specialists/${selectedSpecialistSlots}/slots`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-user-id': user.uid, 'x-user-email': user.email },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newSlot)
     })
     .then(res => res.json())
@@ -219,9 +206,9 @@ export default function AdminPanel({ user }) {
   };
 
   const deleteSlot = (id) => {
-    fetch(`/api/admin/slots/${id}`, {
+    apiFetch(`/api/admin/slots/${id}`, {
       method: 'DELETE',
-      headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
+      
     }).then(() => {
       setSlots(slots.filter(s => s.id !== id));
     });
@@ -489,6 +476,8 @@ export default function AdminPanel({ user }) {
           </table>
         </div>
       </section>
+
+      <AdminAccess specialists={specialists} currentEmail={user?.email} />
     </div>
   );
 }

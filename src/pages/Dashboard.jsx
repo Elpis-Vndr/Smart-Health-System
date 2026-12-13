@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from 'react';
+import { apiFetch } from '../api';
+import Notifications from '../components/Notifications';
 
 export default function Dashboard({ user }) {
   const [specialists, setSpecialists] = useState([]);
@@ -14,13 +16,11 @@ export default function Dashboard({ user }) {
 
 
   useEffect(() => {
-    fetch('/api/specialists')
+    apiFetch('/api/specialists')
       .then(res => res.json())
       .then(setSpecialists);
 
-    fetch('/api/appointments', {
-      headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
-    })
+    apiFetch('/api/appointments')
       .then(res => res.json())
       .then(setAppointments);
   }, [user]);
@@ -29,7 +29,7 @@ export default function Dashboard({ user }) {
 
   useEffect(() => {
     if (selectedSpecialist) {
-      fetch(`/api/specialists/${selectedSpecialist}/slots`)
+      apiFetch(`/api/specialists/${selectedSpecialist}/slots`)
         .then(res => res.json())
         .then(data => {
           setSpecialistAvailability(Array.isArray(data) ? data : []);
@@ -87,7 +87,7 @@ export default function Dashboard({ user }) {
 
   useEffect(() => {
     if (selectedSpecialist && date) {
-      fetch(`/api/specialists/${selectedSpecialist}/slots?date=${date}`)
+      apiFetch(`/api/specialists/${selectedSpecialist}/slots?date=${date}`)
         .then(res => res.json())
         .then(data => {
           setSlots(Array.isArray(data) ? data : []);
@@ -136,12 +136,10 @@ export default function Dashboard({ user }) {
     const savedProfile = localStorage.getItem(profileKey);
     const profile = savedProfile ? JSON.parse(savedProfile) : {};
     
-    fetch('/api/appointments', {
+    apiFetch('/api/appointments', {
       method: 'POST',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ 
         specialist_id: selectedSpecialist, 
@@ -178,12 +176,10 @@ export default function Dashboard({ user }) {
     const details = prompt("Please enter your preferred new date/time:");
     if (!details) return;
     
-    fetch(`/api/appointments/${id}`, {
+    apiFetch(`/api/appointments/${id}`, {
       method: 'PATCH',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ status: 'change_requested', change_request_details: details })
     }).then(() => {
@@ -193,12 +189,9 @@ export default function Dashboard({ user }) {
 
   const cancelAppointment = (id) => {
     if (!window.confirm("Are you sure you want to cancel this appointment?")) return;
-    fetch(`/api/appointments/${id}`, {
+    apiFetch(`/api/appointments/${id}`, {
       method: 'DELETE',
-      headers: { 
-        'x-user-id': user.uid,
-        'x-user-email': user.email
-      }
+      
     }).then(() => {
       setAppointments(appointments.filter(a => a.id !== id));
     });
@@ -222,13 +215,13 @@ export default function Dashboard({ user }) {
 
     if (apt.specialist_id) {
       // Load all availability slots for the specialist (not filtered by date)
-      const availRes = await fetch(`/api/specialists/${apt.specialist_id}/slots`);
+      const availRes = await apiFetch(`/api/specialists/${apt.specialist_id}/slots`);
       const availData = await availRes.json();
       setRescheduleAvailability(Array.isArray(availData) ? availData : []);
       
       // Also load slots for the current date
       if (apt.appointment_date) {
-        const res = await fetch(`/api/specialists/${apt.specialist_id}/slots?date=${apt.appointment_date}`);
+        const res = await apiFetch(`/api/specialists/${apt.specialist_id}/slots?date=${apt.appointment_date}`);
         const data = await res.json();
         setRescheduleSlots(Array.isArray(data) ? data : []);
       }
@@ -275,7 +268,7 @@ export default function Dashboard({ user }) {
     if (!rescheduleForId || !rescheduleDate) return;
     const apt = appointments.find(a => String(a.id) === String(rescheduleForId));
     if (!apt?.specialist_id) return;
-    fetch(`/api/specialists/${apt.specialist_id}/slots?date=${rescheduleDate}`)
+    apiFetch(`/api/specialists/${apt.specialist_id}/slots?date=${rescheduleDate}`)
       .then(res => res.json())
       .then(data => setRescheduleSlots(Array.isArray(data) ? data : []));
   }, [rescheduleForId, rescheduleDate, appointments]);
@@ -359,16 +352,13 @@ export default function Dashboard({ user }) {
     }
 
     // Step 1: Cancel the old appointment (merges time slots back)
-    await fetch(`/api/appointments/${apt.id}`, {
+    await apiFetch(`/api/appointments/${apt.id}`, {
       method: 'DELETE',
-      headers: { 
-        'x-user-id': user.uid,
-        'x-user-email': user.email
-      }
+      
     });
 
     // Step 2: Refresh slots after cancellation (they may have merged/changed)
-    const refreshedSlotsRes = await fetch(`/api/specialists/${apt.specialist_id}/slots?date=${rescheduleDate}`);
+    const refreshedSlotsRes = await apiFetch(`/api/specialists/${apt.specialist_id}/slots?date=${rescheduleDate}`);
     const refreshedSlots = await refreshedSlotsRes.json();
     
     // Find the slot that matches our selected time range (in case IDs changed after merge)
@@ -390,12 +380,10 @@ export default function Dashboard({ user }) {
     const profile = savedProfile ? JSON.parse(savedProfile) : {};
 
     // Step 3: Create new appointment with the new times (use the refreshed slot ID)
-    const res = await fetch('/api/appointments', {
+    const res = await apiFetch('/api/appointments', {
       method: 'POST',
       headers: { 
-        'Content-Type': 'application/json',
-        'x-user-id': user.uid,
-        'x-user-email': user.email
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ 
         specialist_id: apt.specialist_id, 
@@ -422,6 +410,7 @@ export default function Dashboard({ user }) {
 
   return (
     <div style={{ padding: '2rem 0' }}>
+      <Notifications />
       <div className="card booking-form">
         <h3>Book an Appointment</h3>
         <form onSubmit={handleBook}>

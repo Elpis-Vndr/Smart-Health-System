@@ -5,6 +5,7 @@
 node_modules
 dist
 backend/*.test.js
+backend/api-harness.js
 *.log
 npm-debug.log*
 .env

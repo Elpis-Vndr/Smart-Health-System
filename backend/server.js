@@ -1,11 +1,13 @@
 import express from "express";
 import cors from "cors";
+import fs from "fs/promises";
 import path from "path";
 import { fileURLToPath } from "url";
 import pg from "pg";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
 import twilio from "twilio";
+import { sendEmailReminder, sendSMSReminder } from "./reminders.js";
 import {
   connect as connectStore,
   close as closeStore,
@@ -15,6 +17,28 @@ import {
   storageStatus,
   writeJson as writeStoredJson,
 } from "./store.js";
+import { AuthError, bearerToken, firebaseProjectId, verifyIdToken } from "./auth.js";
+import { escapeHtml } from "./html.js";
+import {
+  canDecideAppointment,
+  canReadPatientRecords,
+  canWritePatientRecords,
+  can,
+  permissionsFor,
+  requirePermission,
+} from "./permissions.js";
+import { createDocumentRepo } from "./repo/documents.js";
+import { createPostgresRepo } from "./repo/postgres.js";
+import {
+  SESSION_COOKIE,
+  clearedSessionCookie,
+  createRateLimiter,
+  createSessionStore,
+  csrfMatches,
+  parseCookies,
+  sessionConfig,
+  sessionCookie,
+} from "./session.js";
 
 dotenv.config();
 
@@ -77,7 +101,10 @@ async function sendSMS(to, message) {
   }
 }
 
-const { Pool } = pg;
+const { Pool, types } = pg;
+// Keep DATE columns as 'YYYY-MM-DD' strings (as in JSON mode) instead of JS
+// Date objects shifted by the server's time zone.
+types.setTypeParser(1082, (value) => value);
 const hasDatabase = process.env.USE_DATABASE === "true";
 const pool = hasDatabase
   ? new Pool({
@@ -88,11 +115,50 @@ const pool = hasDatabase
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Express 4 does not catch errors thrown by async handlers: a rejected promise
+// leaves the request hanging and can crash the process. Wrap every route
+// handler so failures reach the error handler registered at the end.
+const wrapAsync = (fn) =>
+  typeof fn === "function" && fn.length < 4
+    ? (req, res, next) => {
+        try {
+          return Promise.resolve(fn(req, res, next)).catch(next);
+        } catch (error) {
+          return next(error);
+        }
+      }
+    : fn;
+for (const method of ["get", "post", "put", "patch", "delete"]) {
+  const original = app[method].bind(app);
+  app[method] = (route, ...handlers) =>
+    // app.get("setting") with one argument reads a setting; leave it alone.
+    handlers.length === 0 ? original(route) : original(route, ...handlers.map(wrapAsync));
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-app.use(cors());
-app.use(express.json());
+// The API is served from the same origin as the app, and sessions use
+// SameSite=Strict cookies. Cross-origin access is off unless CORS_ORIGINS
+// lists the allowed origins (comma-separated).
+const corsOrigins = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+if (corsOrigins.length) app.use(cors({ origin: corsOrigins, credentials: true }));
+// Behind a reverse proxy (Docker host, Render, etc.) set TRUST_PROXY so the
+// login rate limit sees real client addresses.
+if (process.env.TRUST_PROXY) {
+  const value = process.env.TRUST_PROXY;
+  app.set("trust proxy", /^\d+$/.test(value) ? Number(value) : value === "true" ? true : value);
+}
+app.disable("x-powered-by");
+app.use(express.json({ limit: "100kb" }));
+// API responses can carry medical data: never let a browser or proxy cache them.
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 
 // Test seam: tests point this at a temp directory so they never read or write
 // the committed JSON, which doubles as the seed for an empty Redis.
@@ -101,7 +167,6 @@ const jsonPath = (name) => path.join(dataDir, name);
 const specialistsFile = jsonPath("specialists.json");
 const appointmentsFile = jsonPath("appointments.json");
 const slotsFile = jsonPath("availability_slots.json");
-const profilesFile = jsonPath("user_profiles.json");
 
 // Storage is delegated to ./store.js, which uses Redis when REDIS_URL is set
 // and falls back to the JSON files in this directory otherwise.
@@ -157,12 +222,6 @@ function timeToMinutes(t) {
   return h * 60 + m;
 }
 
-function minutesToTime(mins) {
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-}
-
 function dayNameFromDate(dateStr) {
   const d = new Date(`${dateStr}T00:00:00`);
   const day = d.getDay();
@@ -176,29 +235,6 @@ function dayNameFromDate(dateStr) {
     "Saturday",
   ];
   return names[day] || "Monday";
-}
-
-function mergeTimeRanges(ranges) {
-  const sorted = ranges
-    .map((r) => ({ start: r.start, end: r.end, ids: r.ids || [] }))
-    .sort((a, b) => a.start - b.start || a.end - b.end);
-
-  const merged = [];
-  for (const r of sorted) {
-    const last = merged[merged.length - 1];
-    if (!last) {
-      merged.push({ ...r });
-      continue;
-    }
-    // merge overlapping or adjacent
-    if (r.start <= last.end) {
-      last.end = Math.max(last.end, r.end);
-      last.ids = Array.from(new Set([...(last.ids || []), ...(r.ids || [])]));
-    } else {
-      merged.push({ ...r });
-    }
-  }
-  return merged;
 }
 
 function normalizeAppointments(rawAppointments) {
@@ -259,101 +295,406 @@ function normalizeAppointments(rawAppointments) {
   return normalized;
 }
 
-const adminsFile = jsonPath("admins.json");
+// ---------------------------------------------------------------------------
+// Repository, sessions and permissions
+// ---------------------------------------------------------------------------
 
-async function getAdminEmails() {
-  if (hasDatabase) {
-    try {
-      const result = await pool.query("SELECT email FROM admins");
-      return result.rows.map(row => row.email.toLowerCase());
-    } catch (err) {
-      console.error("Error fetching admins from database:", err);
-      const admins = await readJson(adminsFile, ["admin@admin.com"]);
-      return admins.map(email => email.toLowerCase());
-    }
-  }
-  const admins = await readJson(adminsFile, ["admin@admin.com"]);
-  return admins.map(email => email.toLowerCase());
+const repo = hasDatabase
+  ? createPostgresRepo({ pool })
+  : createDocumentRepo({ jsonPath, readJson, mutateJson });
+const sessions = createSessionStore(repo.sessions);
+
+// Admin and doctor roles are granted by email address, so they require a
+// verified email: otherwise anyone could register an unclaimed admin or
+// doctor address in Firebase and inherit that role. Set
+// ALLOW_UNVERIFIED_ROLE_EMAILS=true only for local demos.
+const allowUnverifiedRoleEmails = process.env.ALLOW_UNVERIFIED_ROLE_EMAILS === "true";
+
+async function listSpecialists() {
+  if (hasDatabase) return (await pool.query("SELECT * FROM specialists ORDER BY id")).rows;
+  return readJson(specialistsFile, []);
 }
 
-const checkAuth = async (req, res, next) => {
-  const userId = req.headers["x-user-id"];
-  if (!userId) {
-    console.log("[AUTH] No user ID in headers");
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  const email = (req.headers["x-user-email"] || "").toLowerCase();
-  const adminEmails = await getAdminEmails();
-  const isAdmin = adminEmails.includes(email);
-  
-  // Check if user is a doctor (email matches a specialist)
-  let isDoctor = false;
-  let specialistId = null;
+async function findSpecialistIdByEmail(email) {
+  if (!email) return null;
   if (hasDatabase) {
-    const doctorCheck = await pool.query("SELECT id FROM specialists WHERE LOWER(email) = $1", [email]);
-    if (doctorCheck.rows.length > 0) {
-      isDoctor = true;
-      specialistId = doctorCheck.rows[0].id;
-    }
-  }
-  
-  console.log(`[AUTH] User: ${email}, isAdmin: ${isAdmin}, isDoctor: ${isDoctor}`);
-
-  // Determine role (admin > doctor > customer)
-  let role = "customer";
-  if (isAdmin) role = "admin";
-  else if (isDoctor) role = "doctor";
-
-  if (!hasDatabase) {
-    req.user = { id: userId, email, role, specialistId };
-    return next();
-  }
-
-  const result = await pool.query("SELECT * FROM users WHERE id = $1", [
-    userId,
-  ]);
-  if (result.rows.length === 0) {
-    await pool.query(
-      "INSERT INTO users (id, email, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-      [userId, email, role],
+    const doctorCheck = await pool.query(
+      "SELECT id FROM specialists WHERE LOWER(email) = $1",
+      [email],
     );
-    req.user = { id: userId, email, role, specialistId };
-  } else {
-    // Update role if changed
-    if (result.rows[0].role !== role) {
-      await pool.query("UPDATE users SET role = $1 WHERE id = $2", [role, userId]);
-    }
-    req.user = { id: userId, email, role, specialistId };
+    return doctorCheck.rows[0]?.id != null ? String(doctorCheck.rows[0].id) : null;
   }
+  const specialists = await readJson(specialistsFile, []);
+  const match = specialists.find(
+    (s) => s.email && String(s.email).toLowerCase() === email,
+  );
+  return match ? String(match.id) : null;
+}
+
+// Role precedence: admin > doctor > patient. Looked up on every request, so a
+// promotion, demotion or doctor-email change applies immediately.
+async function resolveRole({ email, emailVerified }) {
+  const eligible = Boolean(email) && (emailVerified || allowUnverifiedRoleEmails);
+  if (!eligible) return { role: "patient", specialistId: null };
+  const isAdmin = (await repo.admins.list()).includes(email);
+  const specialistId = await findSpecialistIdByEmail(email);
+  if (isAdmin) return { role: "admin", specialistId };
+  if (specialistId != null) return { role: "doctor", specialistId };
+  return { role: "patient", specialistId: null };
+}
+
+const clientIp = (req) => req.ip || req.socket?.remoteAddress || null;
+
+async function audit(req, action, { resourceType, resourceId, details, actor } = {}) {
+  const who = actor || req.user || {};
+  try {
+    await repo.audit.add({
+      actor_uid: who.id ?? who.uid ?? null,
+      actor_email: who.email ?? null,
+      actor_role: who.role ?? null,
+      action,
+      resource_type: resourceType ?? null,
+      resource_id: resourceId != null ? String(resourceId) : null,
+      details: details ?? null,
+      ip: clientIp(req),
+    });
+  } catch (error) {
+    // An audit write failure must be visible but must not break the request.
+    console.error(`[AUDIT] failed to record ${action}:`, error.message);
+  }
+}
+
+async function notify(userId, type, message) {
+  try {
+    await repo.notifications.add(userId, type, message);
+  } catch (error) {
+    console.error(`[NOTIFY] failed to notify ${userId}:`, error.message);
+  }
+}
+
+async function userIdForEmail(email) {
+  if (!email) return null;
+  const target = String(email).toLowerCase();
+  const match = (await repo.users.list()).find((u) => String(u.email || "").toLowerCase() === target);
+  return match?.id ?? null;
+}
+
+const authProjectId = firebaseProjectId();
+if (!authProjectId) {
+  console.error(
+    "[AUTH] FIREBASE_PROJECT_ID (or VITE_FIREBASE_PROJECT_ID) is not set: nobody can sign in until it is.",
+  );
+}
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+// Authenticates every protected route from the session cookie. Requests that
+// change data must also send the session's CSRF token in X-CSRF-Token.
+const checkAuth = async (req, res, next) => {
+  const sessionId = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  const session = await sessions.get(sessionId);
+  if (!session) {
+    if (sessionId) res.setHeader("Set-Cookie", clearedSessionCookie());
+    return res.status(401).json({ error: "Not signed in or session expired", code: "SESSION_EXPIRED" });
+  }
+
+  if (!SAFE_METHODS.has(req.method) && !csrfMatches(session.csrfToken, req.get("x-csrf-token"))) {
+    return res.status(403).json({ error: "Missing or invalid CSRF token", code: "CSRF" });
+  }
+
+  const account = await repo.users.get(session.uid);
+  if (!account || account.status === "deactivated") {
+    await sessions.destroyAllFor(session.uid);
+    res.setHeader("Set-Cookie", clearedSessionCookie());
+    return res.status(403).json({ error: "This account has been deactivated", code: "ACCOUNT_DEACTIVATED" });
+  }
+
+  const { role, specialistId } = await resolveRole(session);
+  if (account.role !== role) await repo.users.recordRole(session.uid, role);
+
+  req.sessionId = sessionId;
+  req.session = session;
+  req.user = {
+    id: session.uid,
+    email: session.email,
+    emailVerified: session.emailVerified,
+    role,
+    specialistId,
+    status: account.status,
+  };
   return next();
 };
 
-app.post("/api/admin/promote", checkAuth, async (req, res) => {
-  if (req.user.role !== "admin")
-    return res.status(403).json({ error: "Forbidden" });
-  const { email } = req.body;
-  if (!email) return res.status(400).json({ error: "Email is required" });
+function publicUser(user) {
+  return {
+    id: user.id,
+    email: user.email,
+    emailVerified: user.emailVerified,
+    role: user.role,
+    specialistId: user.specialistId,
+    permissions: permissionsFor(user),
+  };
+}
 
-  const targetEmail = email.toLowerCase();
-
-  if (!hasDatabase) {
-    const adminEmails = await getAdminEmails();
-    if (!adminEmails.includes(targetEmail)) {
-      adminEmails.push(targetEmail);
-      await writeJson(adminsFile, adminEmails);
-    }
-    return res.json({
-      success: true,
-      message: `User ${targetEmail} is now an admin`,
-    });
-  }
-  // Add to admins table
-  await pool.query("INSERT INTO admins (email) VALUES ($1) ON CONFLICT (email) DO NOTHING", [targetEmail]);
-  // Also update users table if they exist
-  await pool.query("UPDATE users SET role = 'admin' WHERE email = $1", [targetEmail]);
-  return res.json({ success: true, message: `User ${targetEmail} is now an admin` });
+// Sign-in attempts per client IP: 10 per 15 minutes by default.
+const loginLimiter = createRateLimiter({
+  windowMs: Number(process.env.LOGIN_RATE_WINDOW_MINUTES || 15) * 60 * 1000,
+  max: Number(process.env.LOGIN_RATE_MAX || 10),
 });
+
+// Exchange a Firebase ID token for a server session (sign-in).
+app.post("/api/session", async (req, res) => {
+  const limit = loginLimiter(clientIp(req) || "unknown");
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(limit.retryAfterSeconds));
+    return res.status(429).json({ error: "Too many sign-in attempts. Try again later." });
+  }
+
+  const token = bearerToken(req);
+  if (!token) return res.status(401).json({ error: "Missing Firebase ID token" });
+  if (!authProjectId) {
+    return res
+      .status(500)
+      .json({ error: "Server authentication is not configured (FIREBASE_PROJECT_ID)." });
+  }
+
+  let identity;
+  try {
+    identity = await verifyIdToken(token, { projectId: authProjectId });
+  } catch (error) {
+    if (error instanceof AuthError) {
+      await audit(req, "auth.login_failed", { details: { reason: error.message }, actor: {} });
+      return res.status(401).json({ error: "Invalid or expired sign-in. Please sign in again." });
+    }
+    console.error("[AUTH] Token verification unavailable:", error.message);
+    return res.status(503).json({ error: "Authentication service unavailable" });
+  }
+
+  const account = await repo.users.touchLogin({ uid: identity.uid, email: identity.email });
+  if (account.status === "deactivated") {
+    await audit(req, "auth.login_blocked", {
+      actor: { id: identity.uid, email: identity.email },
+      details: { reason: "deactivated" },
+    });
+    return res.status(403).json({ error: "This account has been deactivated", code: "ACCOUNT_DEACTIVATED" });
+  }
+
+  if (identity.emailVerified) await repo.patients.claimByEmail(identity.uid, identity.email);
+
+  // Always issue a brand-new session id and drop whatever the browser sent,
+  // so a session id fixed before sign-in is never promoted.
+  const previousId = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  const { id, record } = await sessions.create(identity, { replaceId: previousId });
+  const { role, specialistId } = await resolveRole(identity);
+  await repo.users.recordRole(identity.uid, role);
+
+  const user = {
+    id: identity.uid,
+    email: identity.email,
+    emailVerified: identity.emailVerified,
+    role,
+    specialistId,
+    status: account.status,
+  };
+  res.setHeader("Set-Cookie", sessionCookie(id, { maxAgeMs: sessionConfig().absoluteMs }));
+  await audit(req, "auth.login", { actor: user });
+  return res.json({
+    csrfToken: record.csrfToken,
+    user: publicUser(user),
+    idleTimeoutSeconds: Math.floor(sessionConfig().idleMs / 1000),
+  });
+});
+
+// Current session (used after a page reload to recover the CSRF token).
+app.get("/api/session", checkAuth, async (req, res) => {
+  res.json({
+    csrfToken: req.session.csrfToken,
+    user: publicUser(req.user),
+    idleTimeoutSeconds: Math.floor(sessionConfig().idleMs / 1000),
+  });
+});
+
+// Sign-out: the session is deleted on the server, not just forgotten by the
+// browser. Works even if the session already expired.
+app.delete("/api/session", async (req, res) => {
+  const sessionId = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  const session = await sessions.get(sessionId);
+  if (session) {
+    if (!csrfMatches(session.csrfToken, req.get("x-csrf-token"))) {
+      return res.status(403).json({ error: "Missing or invalid CSRF token", code: "CSRF" });
+    }
+    await sessions.destroy(sessionId);
+    await audit(req, "auth.logout", { actor: { id: session.uid, email: session.email } });
+  }
+  res.setHeader("Set-Cookie", clearedSessionCookie());
+  return res.status(204).end();
+});
+
+app.get("/api/user/role", checkAuth, async (req, res) => {
+  res.json({ role: req.user.role, permissions: permissionsFor(req.user) });
+});
+
+// ---- user administration ---------------------------------------------------
+
+app.get("/api/admin/users", checkAuth, requirePermission("users:manage"), async (req, res) => {
+  const [users, admins] = await Promise.all([repo.users.list(), repo.admins.list()]);
+  res.json(
+    users.map((u) => ({
+      ...u,
+      is_admin: admins.includes(String(u.email || "").toLowerCase()),
+    })),
+  );
+});
+
+app.post("/api/admin/users/:id/status", checkAuth, requirePermission("users:manage"), async (req, res) => {
+  const { status } = req.body || {};
+  if (!["active", "deactivated"].includes(status)) {
+    return res.status(400).json({ error: "status must be 'active' or 'deactivated'" });
+  }
+  if (req.params.id === req.user.id && status === "deactivated") {
+    return res.status(400).json({ error: "You cannot deactivate your own account" });
+  }
+  const updated = await repo.users.setStatus(req.params.id, status);
+  if (!updated) return res.status(404).json({ error: "User not found" });
+  if (status === "deactivated") await sessions.destroyAllFor(req.params.id);
+  await audit(req, status === "deactivated" ? "user.deactivate" : "user.reactivate", {
+    resourceType: "user",
+    resourceId: req.params.id,
+  });
+  res.json(updated);
+});
+
+app.post("/api/admin/promote", checkAuth, requirePermission("users:manage"), async (req, res) => {
+  const { email } = req.body || {};
+  if (!email) return res.status(400).json({ error: "Email is required" });
+  const targetEmail = String(email).trim().toLowerCase();
+  await repo.admins.add(targetEmail);
+  await audit(req, "user.promote_admin", { resourceType: "user", resourceId: targetEmail });
+  return res.json({
+    success: true,
+    message: `User ${targetEmail} is now an admin (takes effect once their email is verified)`,
+  });
+});
+
+app.post("/api/admin/demote", checkAuth, requirePermission("users:manage"), async (req, res) => {
+  const { email } = req.body || {};
+  if (!email) return res.status(400).json({ error: "Email is required" });
+  const targetEmail = String(email).trim().toLowerCase();
+  if (targetEmail === req.user.email) {
+    return res.status(400).json({ error: "You cannot remove your own admin rights" });
+  }
+  await repo.admins.remove(targetEmail);
+  await audit(req, "user.demote_admin", { resourceType: "user", resourceId: targetEmail });
+  return res.json({ success: true });
+});
+
+app.get("/api/admin/audit-log", checkAuth, requirePermission("audit:read"), async (req, res) => {
+  const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 1000);
+  const offset = Math.max(Number(req.query.offset) || 0, 0);
+  await audit(req, "audit.read");
+  res.json(await repo.audit.list({ limit, offset }));
+});
+
+// ---- notifications ---------------------------------------------------------
+
+app.get("/api/notifications", checkAuth, requirePermission("notifications:read-own"), async (req, res) => {
+  res.json(await repo.notifications.listFor(req.user.id));
+});
+
+app.post(
+  "/api/notifications/:id/read",
+  checkAuth,
+  requirePermission("notifications:read-own"),
+  async (req, res) => {
+    const ok = await repo.notifications.markRead(req.user.id, req.params.id);
+    if (!ok) return res.status(404).json({ error: "Not found" });
+    res.json({ success: true });
+  },
+);
+
+// ---- patients and doctor assignments ----------------------------------------
+
+app.get("/api/admin/patients", checkAuth, requirePermission("patients:read-all"), async (req, res) => {
+  const [patients, users] = await Promise.all([repo.patients.list(), repo.users.list()]);
+  const byId = new Map(patients.filter((p) => p.user_id).map((p) => [String(p.user_id), p]));
+  const rows = users
+    .filter((u) => u.role === "patient" || byId.has(String(u.id)))
+    .map((u) => ({
+      id: u.id,
+      email: u.email,
+      status: u.status,
+      displayName: byId.get(String(u.id))?.displayName || u.email,
+      phoneNumber: byId.get(String(u.id))?.phoneNumber || "",
+      dateOfBirth: byId.get(String(u.id))?.dateOfBirth || "",
+      registered: true,
+    }));
+  // Patients an admin registered who have not signed in yet.
+  for (const p of patients.filter((p) => !p.user_id)) {
+    rows.push({ id: null, email: p.email, status: "invited", displayName: p.displayName, phoneNumber: p.phoneNumber, dateOfBirth: p.dateOfBirth, registered: false });
+  }
+  await audit(req, "patients.list");
+  res.json(rows);
+});
+
+app.post("/api/admin/patients", checkAuth, requirePermission("patients:register"), async (req, res) => {
+  const { email, displayName, phoneNumber, dateOfBirth } = req.body || {};
+  if (!email || !/^[^@\s]+@[^@\s]+$/.test(String(email))) {
+    return res.status(400).json({ error: "A valid email is required" });
+  }
+  const created = await repo.patients.preRegister(
+    { email, displayName, phoneNumber, dateOfBirth },
+    req.user.email,
+  );
+  if (created?.conflict) return res.status(409).json({ error: "A patient with this email already exists" });
+  await audit(req, "patient.register", { resourceType: "patient", resourceId: created.email });
+  res.status(201).json(created);
+});
+
+app.get("/api/admin/assignments", checkAuth, requirePermission("assignments:manage"), async (req, res) => {
+  res.json(await repo.assignments.list({ activeOnly: req.query.active === "true" }));
+});
+
+app.post("/api/admin/assignments", checkAuth, requirePermission("assignments:manage"), async (req, res) => {
+  const { specialist_id, patient_id } = req.body || {};
+  if (!specialist_id || !patient_id) {
+    return res.status(400).json({ error: "specialist_id and patient_id are required" });
+  }
+  const specialists = await listSpecialists();
+  const specialist = specialists.find((s) => String(s.id) === String(specialist_id));
+  if (!specialist) return res.status(404).json({ error: "Doctor not found" });
+  const patientAccount = await repo.users.get(String(patient_id));
+  if (!patientAccount) return res.status(404).json({ error: "Patient not found" });
+
+  const { assignment, created } = await repo.assignments.assign(specialist_id, patient_id, req.user.email);
+  if (created) {
+    await audit(req, "assignment.create", {
+      resourceType: "assignment",
+      resourceId: assignment.id,
+      details: { specialist_id: String(specialist_id), patient_id: String(patient_id) },
+    });
+    await notify(patient_id, "assignment", `${specialist.name} has been assigned as your doctor.`);
+    await notify(
+      await userIdForEmail(specialist.email),
+      "assignment",
+      `${patientAccount.email} has been assigned to you as a patient.`,
+    );
+  }
+  res.status(created ? 201 : 200).json(assignment);
+});
+
+app.post(
+  "/api/admin/assignments/:id/end",
+  checkAuth,
+  requirePermission("assignments:manage"),
+  async (req, res) => {
+    const ended = await repo.assignments.end(req.params.id, req.user.email);
+    if (!ended) return res.status(404).json({ error: "Active assignment not found" });
+    await audit(req, "assignment.end", { resourceType: "assignment", resourceId: ended.id });
+    const specialist = (await listSpecialists()).find((s) => String(s.id) === ended.specialist_id);
+    await notify(ended.patient_id, "assignment", `${specialist?.name || "A doctor"} is no longer assigned to you.`);
+    res.json(ended);
+  },
+);
 
 app.get("/api/specialists/:id/slots", async (req, res) => {
   const specialistId = String(req.params.id);
@@ -458,10 +799,16 @@ app.get("/api/specialists/:id/slots", async (req, res) => {
 
   if (date) {
     const day_of_week = dayNameFromDate(date);
-    slots = slots.filter((s) => {
-      // Specific date slots only appear on their exact date
+    // Same rules as file mode: slots for this exact date replace the recurring
+    // ones, and a holiday entry means no availability that day.
+    const specificDateSlots = slots.filter(
+      (s) => s.slot_type === "specific_date" && s.specific_date === date,
+    );
+    slots = specificDateSlots.length > 0
+      ? (specificDateSlots.some((s) => s.is_holiday) ? [] : specificDateSlots)
+      : slots.filter((s) => {
       if (s.slot_type === "specific_date") {
-        return s.specific_date === date;
+        return false;
       }
       if (s.day_of_week && !s.days) {
         return String(s.day_of_week) === String(day_of_week);
@@ -507,9 +854,7 @@ app.get("/api/specialists/:id/slots", async (req, res) => {
   return res.json(slots);
 });
 
-app.post("/api/admin/specialists/:id/slots", checkAuth, async (req, res) => {
-  if (req.user.role !== "admin")
-    return res.status(403).json({ error: "Forbidden" });
+app.post("/api/admin/specialists/:id/slots", checkAuth, requirePermission("availability:manage"), async (req, res) => {
   const { slot_type, days, start_time, end_time, day_of_week, specific_date, is_holiday } = req.body;
   const specialistId = String(req.params.id);
 
@@ -540,64 +885,74 @@ app.post("/api/admin/specialists/:id/slots", checkAuth, async (req, res) => {
       slot.day_of_week = day_of_week;
     }
     
-    allSlots.push(slot);
-    await writeJson(slotsFile, allSlots);
-    return res.json(slot);
+    const saved = await mutateJson(slotsFile, [], (current) => {
+      const list = Array.isArray(current) ? current : [];
+      const created = { ...slot, id: nextId(list) };
+      return { write: [...list, created], result: created };
+    });
+    await audit(req, "availability.create", { resourceType: "slot", resourceId: saved.id, details: { specialist_id: specialistId } });
+    return res.json(saved);
   }
 
   // For database, store the new format
   const result = await pool.query(
-    "INSERT INTO availability_slots (specialist_id, slot_type, days, start_time, end_time, specific_date) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
-    [specialistId, slot_type || "specific_day", days || (day_of_week ? [day_of_week] : []), start_time, end_time, specific_date || null],
+    "INSERT INTO availability_slots (specialist_id, slot_type, days, start_time, end_time, specific_date, is_holiday) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+    [
+      specialistId,
+      slot_type || "specific_day",
+      days || (day_of_week ? [day_of_week] : []),
+      start_time,
+      end_time,
+      slot_type === "specific_date" ? specific_date || null : null,
+      slot_type === "specific_date" && Boolean(is_holiday),
+    ],
   );
+  await audit(req, "availability.create", { resourceType: "slot", resourceId: result.rows[0].id, details: { specialist_id: specialistId } });
   return res.json(result.rows[0]);
 });
 
-app.delete("/api/admin/slots/:id", checkAuth, async (req, res) => {
-  if (req.user.role !== "admin")
-    return res.status(403).json({ error: "Forbidden" });
-
+app.delete("/api/admin/slots/:id", checkAuth, requirePermission("availability:manage"), async (req, res) => {
   if (!hasDatabase) {
-    const allSlots = await readJson(slotsFile, []);
-    const remaining = allSlots.filter(
-      (s) => String(s.id) !== String(req.params.id),
-    );
-    await writeJson(slotsFile, remaining);
-    return res.json({ success: true });
+    await mutateJson(slotsFile, [], (current) => ({
+      write: (Array.isArray(current) ? current : []).filter(
+        (s) => String(s.id) !== String(req.params.id),
+      ),
+    }));
+  } else {
+    await pool.query("DELETE FROM availability_slots WHERE id = $1", [req.params.id]);
   }
-
-  await pool.query("DELETE FROM availability_slots WHERE id = $1", [
-    req.params.id,
-  ]);
+  await audit(req, "availability.delete", { resourceType: "slot", resourceId: req.params.id });
   return res.json({ success: true });
 });
 
-app.post("/api/admin/specialists", checkAuth, async (req, res) => {
+app.post("/api/admin/specialists", checkAuth, requirePermission("doctors:manage"), async (req, res) => {
   try {
-    if (req.user.role !== "admin")
-      return res.status(403).json({ error: "Forbidden" });
-    const { name, specialty, availability_notes, email } = req.body;
+    const { name, specialty, availability_notes, email, qualifications } = req.body;
     if (!name || !specialty)
       return res.status(400).json({ error: "Name and specialty are required" });
 
     if (!hasDatabase) {
-      const specialists = await readJson(specialistsFile, []);
-      const specialist = {
-        id: nextId(specialists),
-        name,
-        specialty,
-        availability_notes: availability_notes || "",
-        email: email || "",
-      };
-      specialists.push(specialist);
-      await writeJson(specialistsFile, specialists);
+      const specialist = await mutateJson(specialistsFile, [], (current) => {
+        const list = Array.isArray(current) ? current : [];
+        const created = {
+          id: nextId(list),
+          name,
+          specialty,
+          availability_notes: availability_notes || "",
+          email: email ? String(email).trim().toLowerCase() : "",
+          qualifications: qualifications || "",
+        };
+        return { write: [...list, created], result: created };
+      });
+      await audit(req, "doctor.register", { resourceType: "doctor", resourceId: specialist.id });
       return res.json(specialist);
     }
 
     const result = await pool.query(
-      "INSERT INTO specialists (name, specialty, availability_notes, email) VALUES ($1, $2, $3, $4) RETURNING *",
-      [name, specialty, availability_notes, email || null],
+      "INSERT INTO specialists (name, specialty, availability_notes, email, qualifications) VALUES ($1, $2, $3, $4, $5) RETURNING *",
+      [name, specialty, availability_notes, email ? String(email).trim().toLowerCase() : null, qualifications || null],
     );
+    await audit(req, "doctor.register", { resourceType: "doctor", resourceId: result.rows[0].id });
     return res.json(result.rows[0]);
   } catch (error) {
     console.error("Error adding specialist:", error);
@@ -605,15 +960,18 @@ app.post("/api/admin/specialists", checkAuth, async (req, res) => {
   }
 });
 
-app.delete("/api/admin/specialists/:id", checkAuth, async (req, res) => {
-  if (req.user.role !== "admin")
-    return res.status(403).json({ error: "Forbidden" });
+app.delete("/api/admin/specialists/:id", checkAuth, requirePermission("doctors:manage"), async (req, res) => {
+  // End the doctor's assignments so no access survives the removal.
+  for (const a of await repo.assignments.list({ specialistId: req.params.id, activeOnly: true })) {
+    await repo.assignments.end(a.id, req.user.email);
+  }
+  await audit(req, "doctor.remove", { resourceType: "doctor", resourceId: req.params.id });
   if (!hasDatabase) {
-    const specialists = await readJson(specialistsFile, []);
-    const filtered = specialists.filter(
-      (s) => String(s.id) !== String(req.params.id),
-    );
-    await writeJson(specialistsFile, filtered);
+    await mutateJson(specialistsFile, [], (current) => ({
+      write: (Array.isArray(current) ? current : []).filter(
+        (s) => String(s.id) !== String(req.params.id),
+      ),
+    }));
 
     await mutateJson(appointmentsFile, [], (appointments) => ({
       write: (Array.isArray(appointments) ? appointments : []).filter(
@@ -629,919 +987,582 @@ app.delete("/api/admin/specialists/:id", checkAuth, async (req, res) => {
   return res.json({ success: true });
 });
 
+// Public list: no doctor emails (they decide who gets the doctor role).
 app.get("/api/specialists", async (req, res) => {
-  if (!hasDatabase) {
-    const specialists = await readJson(specialistsFile, []);
-    return res.json(specialists);
-  }
-  const result = await pool.query("SELECT * FROM specialists");
-  return res.json(result.rows);
+  const specialists = await listSpecialists();
+  return res.json(specialists.map(({ email, ...rest }) => rest));
+});
+
+// Admin list, with the login emails.
+app.get("/api/admin/specialists", checkAuth, requirePermission("doctors:manage"), async (req, res) => {
+  return res.json(await listSpecialists());
 });
 
 app.patch("/api/specialists/:id", checkAuth, async (req, res) => {
-  const isAdmin = req.user.role === "admin";
-  const isDoctor = req.user.role === "doctor";
-  const isOwnProfile = isDoctor && String(req.user.specialistId) === String(req.params.id);
-  
+  const isAdmin = can(req.user, "doctors:manage");
+  const isOwnProfile =
+    can(req.user, "doctors:update-own-profile") &&
+    String(req.user.specialistId) === String(req.params.id);
+
   if (!isAdmin && !isOwnProfile) {
     return res.status(403).json({ error: "Forbidden" });
   }
-  
-  const { availability_notes, email, name, specialty } = req.body;
-  
-  if (!hasDatabase) {
-    const specialists = await readJson(specialistsFile, []);
-    const updated = specialists.map((s) => {
-      if (String(s.id) !== String(req.params.id)) return s;
-      const changes = { ...s };
-      // Doctors can only update availability_notes on their own profile
-      if (availability_notes !== undefined) changes.availability_notes = availability_notes;
-      // Only admins can change email, name, specialty
-      if (isAdmin) {
-        if (email !== undefined) changes.email = email;
-        if (name !== undefined) changes.name = name;
-        if (specialty !== undefined) changes.specialty = specialty;
-      }
-      return changes;
-    });
-    await writeJson(specialistsFile, updated);
-    return res.json({ success: true });
-  }
-  
-  const updates = [];
-  const values = [];
-  let paramCount = 1;
-  
-  // Doctors can only update availability_notes
-  if (availability_notes !== undefined) {
-    updates.push(`availability_notes = $${paramCount++}`);
-    values.push(availability_notes);
-  }
-  
-  // Only admins can update email, name, specialty
+
+  const { availability_notes, email, name, specialty, qualifications } = req.body;
+  // Doctors may edit their notes and qualifications; only admins may change
+  // the login email, name or specialty.
+  const changes = {};
+  if (availability_notes !== undefined) changes.availability_notes = availability_notes;
+  if (qualifications !== undefined) changes.qualifications = qualifications;
   if (isAdmin) {
-    if (email !== undefined) {
-      updates.push(`email = $${paramCount++}`);
-      values.push(email);
-    }
-    if (name !== undefined) {
-      updates.push(`name = $${paramCount++}`);
-      values.push(name);
-    }
-    if (specialty !== undefined) {
-      updates.push(`specialty = $${paramCount++}`);
-      values.push(specialty);
-    }
+    if (email !== undefined) changes.email = email ? String(email).trim().toLowerCase() : "";
+    if (name !== undefined) changes.name = name;
+    if (specialty !== undefined) changes.specialty = specialty;
   }
-  
-  if (updates.length > 0) {
+
+  if (!hasDatabase) {
+    const found = await mutateJson(specialistsFile, [], (current) => {
+      const list = Array.isArray(current) ? current : [];
+      const idx = list.findIndex((s) => String(s.id) === String(req.params.id));
+      if (idx === -1) return { result: false };
+      const next = [...list];
+      next[idx] = { ...list[idx], ...changes };
+      return { write: next, result: true };
+    });
+    if (!found) return res.status(404).json({ error: "Not found" });
+  } else if (Object.keys(changes).length > 0) {
+    const cols = Object.keys(changes);
+    const values = cols.map((c) => changes[c]);
     values.push(req.params.id);
     await pool.query(
-      `UPDATE specialists SET ${updates.join(', ')} WHERE id = $${paramCount}`,
+      `UPDATE specialists SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(", ")} WHERE id = $${cols.length + 1}`,
       values,
     );
   }
+  await audit(req, "doctor.update", {
+    resourceType: "doctor",
+    resourceId: req.params.id,
+    details: { fields: Object.keys(changes) },
+  });
   return res.json({ success: true });
 });
 
-app.get("/api/appointments", checkAuth, async (req, res) => {
+// ---------------------------------------------------------------------------
+// Appointments
+// ---------------------------------------------------------------------------
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^\d{2}:\d{2}(:\d{2})?$/;
+const APPOINTMENT_STATUSES = ["pending", "approved", "rejected", "change_requested"];
+
+const overlapsRange = (startMins, endMins, a) =>
+  Math.max(startMins, timeToMinutes(a.appointment_time)) <
+  Math.min(endMins, timeToMinutes(a.appointment_end_time || a.appointment_time));
+
+async function findSlot(slotId) {
+  if (slotId == null || slotId === "") return null;
+  if (hasDatabase) {
+    const r = await pool.query("SELECT * FROM availability_slots WHERE id = $1", [Number(slotId) || -1]);
+    return r.rows[0] || null;
+  }
+  const allSlots = await readJson(slotsFile, []);
+  return allSlots.find((s) => String(s.id) === String(slotId)) || null;
+}
+
+// Checks the requested date/time against the chosen availability slot.
+// Returns an error message, or null when the request fits.
+function validateAgainstSlot(slot, { specialistId, date, startMins, endMins }) {
+  if (!slot) return "Availability slot not found.";
+  if (String(slot.specialist_id) !== String(specialistId)) {
+    return "That availability slot belongs to a different doctor.";
+  }
+  if (slot.is_holiday) return "The doctor is not available on that date.";
+  if (slot.slot_type === "specific_date" && slot.specific_date && slot.specific_date !== date) {
+    return "That availability slot is for a different date.";
+  }
+  if (startMins < timeToMinutes(slot.start_time) || endMins > timeToMinutes(slot.end_time)) {
+    return "Requested time is outside the available slot.";
+  }
+  return null;
+}
+
+async function patientNames() {
+  const patients = await repo.patients.list();
+  return new Map(patients.filter((p) => p.user_id).map((p) => [String(p.user_id), p.displayName]));
+}
+
+async function listAppointments({ customerId, specialistId } = {}) {
+  let rows;
   if (!hasDatabase) {
-    const rawAppointments = await readJson(appointmentsFile, []);
-    const appointments = normalizeAppointments(rawAppointments);
-    const specialists = await readJson(specialistsFile, []);
-    const profiles = await readJson(profilesFile, []);
-    const specById = new Map(specialists.map((s) => [String(s.id), s]));
-    const profileById = new Map(profiles.map((p) => [String(p.user_id), p]));
-    const withNames = appointments.map((a) => {
-      const profile = profileById.get(String(a.customer_id));
-      return {
-        ...a,
-        specialist_name:
-          a.specialist_name || specById.get(String(a.specialist_id))?.name,
-        patient_name: profile?.displayName || a.email || a.customer_id,
-      };
-    });
-    if (req.user.role !== "admin")
-      return res.json(withNames.filter((a) => a.customer_id === req.user.id));
-    return res.json(withNames);
+    rows = normalizeAppointments(await readJson(appointmentsFile, []));
+  } else {
+    rows = (await pool.query("SELECT * FROM appointments ORDER BY appointment_date, appointment_time")).rows;
   }
-  let query =
-    "SELECT a.*, s.name as specialist_name, u.email as user_email FROM appointments a JOIN specialists s ON a.specialist_id = s.id LEFT JOIN users u ON a.customer_id = u.id";
-  let params = [];
-  if (req.user.role !== "admin") {
-    query += " WHERE a.customer_id = $1";
-    params = [req.user.id];
-  }
-  const result = await pool.query(query, params);
-  const withNames = result.rows.map(a => ({
+  rows = rows
+    .map((a) => ({ ...a, id: String(a.id), specialist_id: a.specialist_id != null ? String(a.specialist_id) : null }))
+    .filter(
+      (a) =>
+        (customerId == null || a.customer_id === customerId) &&
+        (specialistId == null || a.specialist_id === String(specialistId)),
+    );
+  const [specialists, names] = await Promise.all([listSpecialists(), patientNames()]);
+  const specById = new Map(specialists.map((s) => [String(s.id), s]));
+  return rows.map((a) => ({
     ...a,
-    patient_name: a.user_email || a.email || a.customer_id
+    specialist_name: a.specialist_name || specById.get(String(a.specialist_id))?.name || "Unknown",
+    patient_name: names.get(String(a.customer_id)) || a.email || a.customer_id,
   }));
-  res.json(withNames);
+}
+
+async function getAppointment(id) {
+  if (!hasDatabase) {
+    return normalizeAppointments(await readJson(appointmentsFile, [])).find(
+      (a) => String(a.id) === String(id),
+    ) || null;
+  }
+  const r = await pool.query("SELECT * FROM appointments WHERE id = $1", [Number(id) || -1]);
+  return r.rows[0] ? { ...r.rows[0], id: String(r.rows[0].id), specialist_id: String(r.rows[0].specialist_id) } : null;
+}
+
+app.get("/api/appointments", checkAuth, requirePermission("appointments:read-own"), async (req, res) => {
+  if (can(req.user, "appointments:read-all")) {
+    return res.json(await listAppointments());
+  }
+  return res.json(await listAppointments({ customerId: req.user.id }));
 });
 
-app.post("/api/appointments", checkAuth, async (req, res) => {
-  const {
-    specialist_id,
+app.post("/api/appointments", checkAuth, requirePermission("appointments:book"), async (req, res) => {
+  const { specialist_id, date, time, end_time, slot_id, description, phone_number } = req.body || {};
+
+  if (!specialist_id) return res.status(400).json({ error: "Specialist is required." });
+  if (!date || !DATE_RE.test(String(date))) return res.status(400).json({ error: "A valid date is required." });
+  if (!time || !end_time) return res.status(400).json({ error: "Start and end time are required." });
+  if (!TIME_RE.test(String(time)) || !TIME_RE.test(String(end_time))) {
+    return res.status(400).json({ error: "Times must look like HH:MM." });
+  }
+  const startMins = timeToMinutes(time);
+  const endMins = timeToMinutes(end_time);
+  if (endMins <= startMins) return res.status(400).json({ error: "End time must be after start time." });
+
+  const specialist = (await listSpecialists()).find((s) => String(s.id) === String(specialist_id));
+  if (!specialist) return res.status(400).json({ error: "Specialist not found" });
+
+  const slotError = validateAgainstSlot(await findSlot(slot_id), {
+    specialistId: specialist_id,
     date,
-    time,
-    end_time,
-    slot_id,
-    description,
-    phone_number,
-  } = req.body;
+    startMins,
+    endMins,
+  });
+  if (slotError) return res.status(400).json({ error: slotError });
+
+  const profile = await repo.patients.get(req.user.id);
+  const phone = phone_number || profile?.phoneNumber || "";
+  let created;
+
   if (!hasDatabase) {
-    const rawAppointments = await readJson(appointmentsFile, []);
-    const appointments = normalizeAppointments(rawAppointments);
-    const specialists = await readJson(specialistsFile, []);
-    const specialist = specialists.find(
-      (s) => String(s.id) === String(specialist_id),
-    );
-    if (!specialist)
-      return res.status(400).json({ error: "Specialist not found" });
-
-    if (!time || !end_time) {
-      return res
-        .status(400)
-        .json({ error: "Start and end time are required." });
-    }
-
-    const startMins = timeToMinutes(time);
-    const endMins = timeToMinutes(end_time);
-    if (endMins <= startMins) {
-      return res
-        .status(400)
-        .json({ error: "End time must be after start time." });
-    }
-
-    // Validate against the selected availability slot
-    const allSlots = await readJson(slotsFile, []);
-    const slot = allSlots.find((s) => String(s.id) === String(slot_id));
-    if (!slot)
-      return res.status(400).json({ error: "Availability slot not found." });
-
-    const slotStart = timeToMinutes(slot.start_time);
-    const slotEnd = timeToMinutes(slot.end_time);
-    if (startMins < slotStart || endMins > slotEnd) {
-      return res
-        .status(400)
-        .json({ error: "Requested time is outside the available slot." });
-    }
-
-    const profiles = await readJson(profilesFile, []);
-    const userProfile = profiles.find(
-      (p) => String(p.user_id) === String(req.user.id),
-    );
-
     // The overlap check and the insert run inside one atomic mutation, so two
     // concurrent bookings can neither both pass the check nor overwrite each
     // other's appointment.
     try {
-      const apt = await mutateJson(appointmentsFile, [], (rawAppointments) => {
+      created = await mutateJson(appointmentsFile, [], (rawAppointments) => {
         const appointments = normalizeAppointments(rawAppointments);
-
-        // Check for time overlaps on the same date (not tied to slot_id)
-        const overlaps = appointments.find(
+        const clash = appointments.find(
           (a) =>
             String(a.specialist_id) === String(specialist_id) &&
             a.appointment_date === date &&
             a.status !== "rejected" &&
-            // overlap check: two ranges overlap if max(start1, start2) < min(end1, end2)
-            Math.max(startMins, timeToMinutes(a.appointment_time)) <
-              Math.min(
-                endMins,
-                timeToMinutes(a.appointment_end_time || a.appointment_time),
-              ),
+            overlapsRange(startMins, endMins, a),
         );
-        if (overlaps) {
-          throw new HttpError(400, {
-            error: "Requested time overlaps an existing booking on this date.",
-          });
+        if (clash) {
+          throw new HttpError(400, { error: "Requested time overlaps an existing booking on this date." });
         }
-
-        const created = {
+        const apt = {
           id: nextId(appointments),
           customer_id: req.user.id,
-          specialist_id,
+          specialist_id: String(specialist_id),
           appointment_date: date,
           appointment_time: time,
           appointment_end_time: end_time,
-          slot_id: slot_id || null,
+          slot_id: slot_id != null ? String(slot_id) : null,
           status: "pending",
           specialist_name: specialist.name,
           description: description || null,
           email: req.user.email,
-          phone_number: phone_number || userProfile?.phoneNumber || "",
+          phone_number: phone,
           reminder_sent: false,
+          dayof_reminder_sent: false,
         };
-        appointments.push(created);
-        return { write: appointments, result: created };
+        appointments.push(apt);
+        return { write: appointments, result: apt };
       });
-
-      return res.json(apt);
     } catch (error) {
       if (sendHttpError(res, error)) return;
-      console.error("[BOOKING] Error creating appointment:", error);
-      return res.status(500).json({ error: "Failed to create appointment" });
+      throw error;
+    }
+  } else {
+    // Same guarantee in Postgres: a transaction-scoped advisory lock per
+    // doctor and date serialises the check and the insert.
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`appt:${specialist_id}:${date}`]);
+      const existing = await client.query(
+        "SELECT appointment_time, appointment_end_time FROM appointments WHERE specialist_id = $1 AND appointment_date = $2 AND status != 'rejected'",
+        [Number(specialist_id), date],
+      );
+      if (existing.rows.some((a) => overlapsRange(startMins, endMins, a))) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Requested time overlaps an existing booking on this date." });
+      }
+      const result = await client.query(
+        `INSERT INTO appointments
+           (customer_id, specialist_id, appointment_date, appointment_time, appointment_end_time,
+            slot_id, status, email, description, phone_number)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9) RETURNING *`,
+        [
+          req.user.id,
+          Number(specialist_id),
+          date,
+          time,
+          end_time,
+          slot_id != null && slot_id !== "" ? Number(slot_id) : null,
+          req.user.email,
+          description || null,
+          phone,
+        ],
+      );
+      await client.query("COMMIT");
+      created = {
+        ...result.rows[0],
+        id: String(result.rows[0].id),
+        specialist_id: String(result.rows[0].specialist_id),
+        specialist_name: specialist.name,
+      };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
-  // Check for time overlaps on the same date (database mode)
-  const existing = await pool.query(
-    "SELECT * FROM appointments WHERE specialist_id = $1 AND appointment_date = $2 AND status != 'rejected'",
-    [specialist_id, date],
-  );
-
-  const startMinsDb = timeToMinutes(time);
-  const endMinsDb = timeToMinutes(end_time);
-  const hasOverlap = existing.rows.some((a) => {
-    const aptStart = timeToMinutes(a.appointment_time);
-    const aptEnd = timeToMinutes(a.appointment_end_time || a.appointment_time);
-    return Math.max(startMinsDb, aptStart) < Math.min(endMinsDb, aptEnd);
+  await audit(req, "appointment.create", {
+    resourceType: "appointment",
+    resourceId: created.id,
+    details: { specialist_id: String(specialist_id), date, time, end_time },
   });
-
-  if (hasOverlap) {
-    return res
-      .status(400)
-      .json({ error: "Requested time overlaps an existing booking on this date." });
-  }
-
-  const result = await pool.query(
-    "INSERT INTO appointments (customer_id, specialist_id, appointment_date, appointment_time, appointment_end_time, slot_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
-    [req.user.id, specialist_id, date, time, end_time, slot_id],
+  await notify(
+    await userIdForEmail(specialist.email),
+    "appointment",
+    `New appointment request on ${date} at ${time}.`,
   );
-
-  const response = result.rows[0];
-  const specResult = await pool.query(
-    "SELECT name FROM specialists WHERE id = $1",
-    [specialist_id],
-  );
-  response.specialist_name = specResult.rows[0]?.name;
-
-  res.json(response);
+  return res.json(created);
 });
 
 app.patch("/api/appointments/:id", checkAuth, async (req, res) => {
-  const {
-    status,
-    change_request_details,
-    notes,
-    appointment_date,
-    appointment_time,
-    appointment_end_time,
-    slot_id,
-  } = req.body;
+  const body = req.body || {};
+  const { status, change_request_details, notes, appointment_date, appointment_time, appointment_end_time, slot_id } = body;
 
-  if (!hasDatabase) {
-    const rawAppointments = await readJson(appointmentsFile, []);
-    const appointments = normalizeAppointments(rawAppointments);
-    const idx = appointments.findIndex(
-      (a) => String(a.id) === String(req.params.id),
-    );
-    if (idx === -1) {
-      console.error(
-        `[ERROR] Appointment ${req.params.id} not found in appointments array (length: ${appointments.length})`,
-      );
-      return res.status(404).json({ error: "Not found" });
-    }
+  const current = await getAppointment(req.params.id);
+  if (!current) return res.status(404).json({ error: "Not found" });
 
-    const current = appointments[idx];
-    console.log(
-      `[DEBUG] Found appointment ${req.params.id} at index ${idx}, current status: ${current.status}`,
-    );
+  const isOwner = current.customer_id === req.user.id && can(req.user, "appointments:change-own");
+  const mayDecide = canDecideAppointment(req.user, current);
+  const mayAnnotate = can(req.user, "appointments:annotate");
 
-    // Find the corresponding raw appointment to update
-    const rawIdx = rawAppointments.findIndex((a) => {
-      const aId = a?.id != null ? String(a.id) : null;
-      return aId === String(req.params.id);
-    });
-
-    // Allow setting notes to empty string (clear notes)
-    const shouldUpdateNotes = notes !== undefined;
-    const isDoctor = req.user.role === "doctor";
-    const isAdmin = req.user.role === "admin";
-    const isPatient = current.customer_id === req.user.id;
-    const isDoctorForAppointment = isDoctor && String(req.user.specialistId) === String(current.specialist_id);
-    
-    if (!isAdmin && !isPatient && !isDoctorForAppointment) {
-      return res.status(403).json({ error: "Unauthorized" });
-    }
-    // Only admins and the assigned doctor can approve/reject
-    if (!isAdmin && !isDoctorForAppointment && (status === "approved" || status === "rejected")) {
-      return res.status(403).json({ error: "Only admins and the assigned doctor can approve or reject" });
-    }
-
-    // If the old appointment was approved and we're changing status (to rejected or anything else), merge its time back into availability
-    const willChangeFromApproved =
-      current.status === "approved" && status && status !== "approved";
-    if (
-      willChangeFromApproved &&
-      current.specialist_id &&
-      current.appointment_date &&
-      current.appointment_time &&
-      current.appointment_end_time
-    ) {
-      const specialistId = String(current.specialist_id);
-      const day_of_week = dayNameFromDate(current.appointment_date);
-      const addStart = timeToMinutes(current.appointment_time);
-      const addEnd = timeToMinutes(current.appointment_end_time);
-
-      const allSlots = await readJson(slotsFile, []);
-      const sameDay = allSlots.filter(
-        (s) =>
-          String(s.specialist_id) === specialistId &&
-          String(s.day_of_week) === String(day_of_week),
-      );
-      const other = allSlots.filter(
-        (s) =>
-          !(
-            String(s.specialist_id) === specialistId &&
-            String(s.day_of_week) === String(day_of_week)
-          ),
-      );
-
-      const ranges = sameDay.map((s) => ({
-        start: timeToMinutes(s.start_time),
-        end: timeToMinutes(s.end_time),
-        ids: [String(s.id)],
-      }));
-      ranges.push({ start: addStart, end: addEnd, ids: [] });
-
-      const merged = mergeTimeRanges(ranges);
-      const nextSlots = merged.map((m) => {
-        const existingIds = (m.ids || []).filter(Boolean);
-        const chosenId =
-          existingIds.length > 0
-            ? existingIds.sort((a, b) => Number(a) - Number(b))[0]
-            : nextId(allSlots);
-        return {
-          id: chosenId,
-          specialist_id: specialistId,
-          day_of_week,
-          start_time: minutesToTime(m.start),
-          end_time: minutesToTime(m.end),
-        };
-      });
-
-      await writeJson(slotsFile, other.concat(nextSlots));
-    }
-
-    // Validate slot/time changes (used by reschedule flow)
-    // Only validate slot/time if rescheduling or changing times — not for status-only updates
-    const isTimeChange =
-      appointment_date !== undefined ||
-      appointment_time !== undefined ||
-      appointment_end_time !== undefined ||
-      slot_id !== undefined;
-
-    const nextDate = appointment_date ?? current.appointment_date;
-    const nextStart = appointment_time ?? current.appointment_time;
-    const nextEnd = appointment_end_time ?? current.appointment_end_time;
-    const nextSlotId = slot_id ?? current.slot_id;
-    const nextStatus = status ?? current.status;
-
-    if (isTimeChange && nextSlotId && nextDate && nextStart && nextEnd) {
-      const startMins = timeToMinutes(nextStart);
-      const endMins = timeToMinutes(nextEnd);
-      if (endMins <= startMins) {
-        return res
-          .status(400)
-          .json({ error: "End time must be after start time." });
-      }
-
-      const allSlots = await readJson(slotsFile, []);
-      const slot = allSlots.find((s) => String(s.id) === String(nextSlotId));
-      if (!slot)
-        return res.status(400).json({ error: "Availability slot not found." });
-
-      const slotStart = timeToMinutes(slot.start_time);
-      const slotEnd = timeToMinutes(slot.end_time);
-      if (startMins < slotStart || endMins > slotEnd) {
-        return res
-          .status(400)
-          .json({ error: "Requested time is outside the available slot." });
-      }
-
-      // Prevent overlaps with other non-rejected appointments in same slot/date
-      const overlaps = appointments.find(
-        (a) =>
-          String(a.id) !== String(current.id) &&
-          String(a.specialist_id) === String(current.specialist_id) &&
-          a.appointment_date === nextDate &&
-          String(a.slot_id || "") === String(nextSlotId) &&
-          a.status !== "rejected" &&
-          Math.max(startMins, timeToMinutes(a.appointment_time)) <
-            Math.min(
-              endMins,
-              timeToMinutes(a.appointment_end_time || a.appointment_time),
-            ),
-      );
-      if (overlaps) {
-        return res
-          .status(400)
-          .json({
-            error: "Requested time overlaps an existing booking in this slot.",
-          });
-      }
-    }
-
-    // Determine the final status - if status is provided, use it; otherwise keep current
-    const finalStatus = status !== undefined ? status : current.status;
-
-    // Create updated appointment with explicit status - ensure ALL fields are preserved
-    const updatedAppointment = {
-      id: String(current.id),
-      customer_id: current.customer_id,
-      specialist_id: current.specialist_id,
-      specialist_name: current.specialist_name || null,
-      appointment_date:
-        appointment_date !== undefined
-          ? appointment_date
-          : current.appointment_date,
-      appointment_time:
-        appointment_time !== undefined
-          ? appointment_time
-          : current.appointment_time,
-      appointment_end_time:
-        appointment_end_time !== undefined
-          ? appointment_end_time
-          : current.appointment_end_time,
-      slot_id: slot_id !== undefined ? slot_id : current.slot_id,
-      status: String(finalStatus), // Explicitly set status as string - CRITICAL
-      change_request_details:
-        change_request_details !== undefined
-          ? change_request_details
-          : current.change_request_details,
-      notes: shouldUpdateNotes
-        ? notes !== undefined
-          ? notes
-          : null
-        : current.notes,
-      email: current.email || null,
-      description: current.description || null,
-      phone_number: current.phone_number || null,
-      reminder_sent: current.reminder_sent || false,
-    };
-
-    // Update the appointments array
-    appointments[idx] = updatedAppointment;
-    const updated = appointments[idx];
-
-    // Debug log to verify status is set
-    if (status === "rejected") {
-      console.log(
-        `[DEBUG] Rejecting appointment ${req.params.id}: current.status=${current.status}, finalStatus=${finalStatus}, updated.status=${updated.status}`,
-      );
-    }
-
-    // Only split slots for specific_date type - recurring slots (weekdays, all_week, etc.) should remain
-    // intact since they represent availability across multiple dates
-    if (finalStatus === "approved" && updated.slot_id) {
-      const allSlots = await readJson(slotsFile, []);
-      const slotIndex = allSlots.findIndex(
-        (s) => String(s.id) === String(updated.slot_id),
-      );
-      if (slotIndex !== -1) {
-        const slot = allSlots[slotIndex];
-        
-        // Only split specific_date slots - recurring slots should stay intact
-        const isRecurringSlot = slot.slot_type !== "specific_date";
-        
-        if (!isRecurringSlot) {
-          const slotStart = timeToMinutes(slot.start_time);
-          const slotEnd = timeToMinutes(slot.end_time);
-          const aptStart = timeToMinutes(updated.appointment_time);
-          const aptEnd = timeToMinutes(
-            updated.appointment_end_time || updated.appointment_time,
-          );
-
-          if (aptStart >= slotStart && aptEnd <= slotEnd) {
-            const newSlots = [];
-
-            if (aptStart > slotStart) {
-              newSlots.push({
-                id: nextId(allSlots.concat(newSlots)),
-                specialist_id: slot.specialist_id,
-                day_of_week: slot.day_of_week,
-                slot_type: slot.slot_type,
-                specific_date: slot.specific_date,
-                start_time: slot.start_time,
-                end_time: minutesToTime(aptStart),
-              });
-            }
-
-            if (aptEnd < slotEnd) {
-              newSlots.push({
-                id: nextId(allSlots.concat(newSlots)),
-                specialist_id: slot.specialist_id,
-                day_of_week: slot.day_of_week,
-                slot_type: slot.slot_type,
-                specific_date: slot.specific_date,
-                start_time: minutesToTime(aptEnd),
-                end_time: slot.end_time,
-              });
-            }
-
-            allSlots.splice(slotIndex, 1, ...newSlots);
-            await writeJson(slotsFile, allSlots);
-          }
-        }
-      }
-    }
-
-    // Only merge for rejected status if it wasn't already merged above (i.e., if it wasn't previously approved)
-    if (
-      finalStatus === "rejected" &&
-      current.status !== "approved" &&
-      updated.specialist_id &&
-      updated.appointment_date &&
-      updated.appointment_time &&
-      updated.appointment_end_time
-    ) {
-      const specialistId = String(updated.specialist_id);
-      const day_of_week = dayNameFromDate(updated.appointment_date);
-      const addStart = timeToMinutes(updated.appointment_time);
-      const addEnd = timeToMinutes(updated.appointment_end_time);
-
-      const allSlots = await readJson(slotsFile, []);
-      const sameDay = allSlots.filter(
-        (s) =>
-          String(s.specialist_id) === specialistId &&
-          String(s.day_of_week) === String(day_of_week),
-      );
-      const other = allSlots.filter(
-        (s) =>
-          !(
-            String(s.specialist_id) === specialistId &&
-            String(s.day_of_week) === String(day_of_week)
-          ),
-      );
-
-      const ranges = sameDay.map((s) => ({
-        start: timeToMinutes(s.start_time),
-        end: timeToMinutes(s.end_time),
-        ids: [String(s.id)],
-      }));
-      ranges.push({ start: addStart, end: addEnd, ids: [] });
-
-      const merged = mergeTimeRanges(ranges);
-      const nextSlots = merged.map((m) => {
-        const existingIds = (m.ids || []).filter(Boolean);
-        const chosenId =
-          existingIds.length > 0
-            ? existingIds.sort((a, b) => Number(a) - Number(b))[0]
-            : nextId(allSlots);
-        return {
-          id: chosenId,
-          specialist_id: specialistId,
-          day_of_week,
-          start_time: minutesToTime(m.start),
-          end_time: minutesToTime(m.end),
-        };
-      });
-
-      await writeJson(slotsFile, other.concat(nextSlots));
-    }
-
-    // The lookup, the field updates and the write run inside one atomic
-    // mutation. Re-reading first is not enough: a booking that lands between
-    // the read and the write would still be clobbered by the stale array.
-    try {
-      const saved = await mutateJson(
-        appointmentsFile,
-        [],
-        (rawAppointments) => {
-          const freshAppointments = normalizeAppointments(rawAppointments);
-          const freshIdx = freshAppointments.findIndex(
-            (a) => String(a.id) === String(req.params.id),
-          );
-          if (freshIdx === -1) {
-            throw new HttpError(404, { error: "Not found" });
-          }
-
-          const freshCurrent = freshAppointments[freshIdx];
-          freshAppointments[freshIdx] = {
-            ...freshCurrent,
-            status:
-              status !== undefined ? String(status) : freshCurrent.status,
-            change_request_details:
-              change_request_details !== undefined
-                ? change_request_details
-                : freshCurrent.change_request_details,
-            notes: shouldUpdateNotes
-              ? notes !== undefined
-                ? notes
-                : null
-              : freshCurrent.notes,
-            appointment_date:
-              appointment_date !== undefined
-                ? appointment_date
-                : freshCurrent.appointment_date,
-            appointment_time:
-              appointment_time !== undefined
-                ? appointment_time
-                : freshCurrent.appointment_time,
-            appointment_end_time:
-              appointment_end_time !== undefined
-                ? appointment_end_time
-                : freshCurrent.appointment_end_time,
-            slot_id: slot_id !== undefined ? slot_id : freshCurrent.slot_id,
-          };
-
-          // CRITICAL: Force status if rejecting (double-check)
-          if (status === "rejected") {
-            freshAppointments[freshIdx].status = "rejected";
-          }
-
-          return {
-            write: freshAppointments,
-            result: freshAppointments[freshIdx],
-          };
-        },
-      );
-
-      return res.json(saved);
-    } catch (error) {
-      if (sendHttpError(res, error)) return;
-      console.error("[ERROR] Failed to write appointments file:", error);
-      return res.status(500).json({ error: "Failed to save appointment" });
-    }
-  }
-
-  // Database mode continues here...
-  const isAdmin = req.user.role === "admin";
-  const isDoctor = req.user.role === "doctor";
-  
-  // Get the appointment first to check authorization
-  const aptCheck = await pool.query("SELECT * FROM appointments WHERE id = $1", [req.params.id]);
-  if (aptCheck.rows.length === 0) {
-    return res.status(404).json({ error: "Appointment not found" });
-  }
-  const appointment = aptCheck.rows[0];
-  
-  const isPatient = appointment.customer_id === req.user.id;
-  const isDoctorForAppointment = isDoctor && String(req.user.specialistId) === String(appointment.specialist_id);
-  
-  if (!isAdmin && !isPatient && !isDoctorForAppointment) {
+  if (!isOwner && !mayDecide && !mayAnnotate) {
     return res.status(403).json({ error: "Unauthorized" });
   }
-  
-  // Only admins and the assigned doctor can approve/reject
-  if (!isAdmin && !isDoctorForAppointment && (status === "approved" || status === "rejected")) {
+  if (status !== undefined && !APPOINTMENT_STATUSES.includes(status)) {
+    return res.status(400).json({ error: "Unknown status" });
+  }
+  if ((status === "approved" || status === "rejected") && !mayDecide) {
     return res.status(403).json({ error: "Only admins and the assigned doctor can approve or reject" });
   }
+  if (status === "pending" && !mayDecide) {
+    return res.status(403).json({ error: "Only admins and the assigned doctor can reset an appointment" });
+  }
+  if (notes !== undefined && !mayDecide && !mayAnnotate) {
+    return res.status(403).json({ error: "Only staff can add notes" });
+  }
+  if (change_request_details !== undefined && !isOwner) {
+    return res.status(403).json({ error: "Only the patient can request a change" });
+  }
 
-  if (status === "approved") {
-    const apt = await pool.query("SELECT * FROM appointments WHERE id = $1", [
-      req.params.id,
-    ]);
-    if (apt.rows.length > 0 && apt.rows[0].slot_id) {
+  const isTimeChange =
+    appointment_date !== undefined ||
+    appointment_time !== undefined ||
+    appointment_end_time !== undefined ||
+    slot_id !== undefined;
+  if (isTimeChange && !isOwner && !mayDecide) {
+    return res.status(403).json({ error: "Unauthorized" });
+  }
+
+  const next = {
+    appointment_date: appointment_date ?? current.appointment_date,
+    appointment_time: appointment_time ?? current.appointment_time,
+    appointment_end_time: appointment_end_time ?? current.appointment_end_time,
+    slot_id: slot_id ?? current.slot_id,
+  };
+  // A patient who moves an appointment sends it back for approval.
+  let nextStatus = status ?? current.status;
+  if (isTimeChange && !mayDecide) nextStatus = "pending";
+
+  let startMins = 0;
+  let endMins = 0;
+  if (isTimeChange) {
+    if (!DATE_RE.test(String(next.appointment_date)) || !TIME_RE.test(String(next.appointment_time)) || !TIME_RE.test(String(next.appointment_end_time))) {
+      return res.status(400).json({ error: "A valid date and start/end time are required." });
+    }
+    startMins = timeToMinutes(next.appointment_time);
+    endMins = timeToMinutes(next.appointment_end_time);
+    if (endMins <= startMins) return res.status(400).json({ error: "End time must be after start time." });
+    const slotError = validateAgainstSlot(await findSlot(next.slot_id), {
+      specialistId: current.specialist_id,
+      date: next.appointment_date,
+      startMins,
+      endMins,
+    });
+    if (slotError) return res.status(400).json({ error: slotError });
+  }
+
+  const clashMessage = "Requested time overlaps an existing booking on this date.";
+  const clashes = (list) =>
+    isTimeChange &&
+    list.some(
+      (a) =>
+        String(a.id) !== String(current.id) &&
+        String(a.specialist_id) === String(current.specialist_id) &&
+        a.appointment_date === next.appointment_date &&
+        a.status !== "rejected" &&
+        overlapsRange(startMins, endMins, a),
+    );
+
+  let saved;
+  if (!hasDatabase) {
+    try {
+      saved = await mutateJson(appointmentsFile, [], (rawAppointments) => {
+        const appointments = normalizeAppointments(rawAppointments);
+        const idx = appointments.findIndex((a) => String(a.id) === String(req.params.id));
+        if (idx === -1) throw new HttpError(404, { error: "Not found" });
+        if (clashes(appointments)) throw new HttpError(400, { error: clashMessage });
+        const fresh = appointments[idx];
+        appointments[idx] = {
+          ...fresh,
+          ...(isTimeChange ? next : {}),
+          slot_id: isTimeChange && next.slot_id != null ? String(next.slot_id) : fresh.slot_id,
+          status: String(nextStatus),
+          change_request_details:
+            change_request_details !== undefined ? change_request_details : fresh.change_request_details,
+          notes: notes !== undefined ? notes : fresh.notes,
+          // A new time needs new reminders.
+          ...(isTimeChange ? { reminder_sent: false, dayof_reminder_sent: false } : {}),
+        };
+        return { write: appointments, result: appointments[idx] };
+      });
+    } catch (error) {
+      if (sendHttpError(res, error)) return;
+      throw error;
+    }
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (isTimeChange) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+          `appt:${current.specialist_id}:${next.appointment_date}`,
+        ]);
+        const others = await client.query(
+          "SELECT id, specialist_id, appointment_date, appointment_time, appointment_end_time, status FROM appointments WHERE specialist_id = $1 AND appointment_date = $2",
+          [Number(current.specialist_id), next.appointment_date],
+        );
+        if (clashes(others.rows)) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({ error: clashMessage });
+        }
+      }
+      const result = await client.query(
+        `UPDATE appointments SET
+           status = $1,
+           change_request_details = CASE WHEN $2::boolean THEN $3 ELSE change_request_details END,
+           notes = CASE WHEN $4::boolean THEN $5 ELSE notes END,
+           appointment_date = $6,
+           appointment_time = $7,
+           appointment_end_time = $8,
+           slot_id = $9,
+           reminder_sent = CASE WHEN $10::boolean THEN false ELSE reminder_sent END,
+           dayof_reminder_sent = CASE WHEN $10::boolean THEN false ELSE dayof_reminder_sent END
+         WHERE id = $11 RETURNING *`,
+        [
+          nextStatus,
+          change_request_details !== undefined,
+          change_request_details ?? null,
+          notes !== undefined,
+          notes ?? null,
+          next.appointment_date,
+          next.appointment_time,
+          next.appointment_end_time,
+          next.slot_id != null && next.slot_id !== "" ? Number(next.slot_id) : null,
+          isTimeChange,
+          Number(req.params.id),
+        ],
+      );
+      await client.query("COMMIT");
+      saved = { ...result.rows[0], id: String(result.rows[0].id), specialist_id: String(result.rows[0].specialist_id) };
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
-  let query =
-    "UPDATE appointments SET status = COALESCE($1, status), change_request_details = COALESCE($2, change_request_details), notes = COALESCE($3, notes), appointment_date = COALESCE($4, appointment_date), appointment_time = COALESCE($5, appointment_time) WHERE id = $6";
-  let params = [
-    status,
-    change_request_details,
-    notes,
-    appointment_date,
-    appointment_time,
-    req.params.id,
-  ];
-
-  await pool.query(query, params);
-  res.json({ success: true });
+  await audit(req, "appointment.update", {
+    resourceType: "appointment",
+    resourceId: current.id,
+    details: {
+      fields: Object.keys(body),
+      ...(String(nextStatus) !== String(current.status) ? { from: current.status, to: nextStatus } : {}),
+    },
+  });
+  if (String(nextStatus) !== String(current.status) && current.customer_id !== req.user.id) {
+    await notify(
+      current.customer_id,
+      "appointment",
+      `Your appointment on ${saved.appointment_date} at ${saved.appointment_time} is now ${nextStatus.replace("_", " ")}.`,
+    );
+  }
+  return res.json(saved);
 });
 
 app.delete("/api/appointments/:id", checkAuth, async (req, res) => {
+  const current = await getAppointment(req.params.id);
+  if (!current) return res.status(404).json({ error: "Not found" });
+
+  const isOwner = current.customer_id === req.user.id && can(req.user, "appointments:change-own");
+  if (!isOwner && !can(req.user, "appointments:annotate")) {
+    return res.status(403).json({ error: "Unauthorized" });
+  }
+
   if (!hasDatabase) {
-    const rawAppointments = await readJson(appointmentsFile, []);
-    const appointments = normalizeAppointments(rawAppointments);
-    const idx = appointments.findIndex(
-      (a) => String(a.id) === String(req.params.id),
-    );
-    if (idx === -1) return res.status(404).json({ error: "Not found" });
-
-    const apt = appointments[idx];
-    if (req.user.role !== "admin" && apt.customer_id !== req.user.id) {
-      return res.status(403).json({ error: "Unauthorized" });
-    }
-
-    if (
-      apt.status === "approved" &&
-      apt.specialist_id &&
-      apt.appointment_date &&
-      apt.appointment_time &&
-      apt.appointment_end_time
-    ) {
-      const specialistId = String(apt.specialist_id);
-      const day_of_week = dayNameFromDate(apt.appointment_date);
-      const addStart = timeToMinutes(apt.appointment_time);
-      const addEnd = timeToMinutes(apt.appointment_end_time);
-
-      const allSlots = await readJson(slotsFile, []);
-      const sameDay = allSlots.filter(
-        (s) =>
-          String(s.specialist_id) === specialistId &&
-          String(s.day_of_week) === String(day_of_week),
-      );
-      const other = allSlots.filter(
-        (s) =>
-          !(
-            String(s.specialist_id) === specialistId &&
-            String(s.day_of_week) === String(day_of_week)
-          ),
-      );
-
-      const ranges = sameDay.map((s) => ({
-        start: timeToMinutes(s.start_time),
-        end: timeToMinutes(s.end_time),
-        ids: [String(s.id)],
-      }));
-      ranges.push({ start: addStart, end: addEnd, ids: [] });
-
-      const merged = mergeTimeRanges(ranges);
-      const nextSlots = merged.map((m) => {
-        const existingIds = (m.ids || []).filter(Boolean);
-        const chosenId =
-          existingIds.length > 0
-            ? existingIds.sort((a, b) => Number(a) - Number(b))[0]
-            : nextId(allSlots);
-        return {
-          id: chosenId,
-          specialist_id: specialistId,
-          day_of_week,
-          start_time: minutesToTime(m.start),
-          end_time: minutesToTime(m.end),
-        };
-      });
-
-      await writeJson(slotsFile, other.concat(nextSlots));
-    }
-
-    // Remove atomically: writing back the array read above would also drop any
-    // booking that landed in the meantime.
+    // Remove atomically: writing back an array read earlier would also drop
+    // any booking that landed in the meantime.
     try {
       await mutateJson(appointmentsFile, [], (freshRaw) => {
         const fresh = normalizeAppointments(freshRaw);
-        const freshIdx = fresh.findIndex(
-          (a) => String(a.id) === String(req.params.id),
-        );
-        if (freshIdx === -1) {
-          throw new HttpError(404, { error: "Not found" });
-        }
-        fresh.splice(freshIdx, 1);
+        const idx = fresh.findIndex((a) => String(a.id) === String(req.params.id));
+        if (idx === -1) throw new HttpError(404, { error: "Not found" });
+        fresh.splice(idx, 1);
         return { write: fresh, result: true };
       });
     } catch (error) {
       if (sendHttpError(res, error)) return;
-      console.error("[ERROR] Failed to delete appointment:", error);
-      return res.status(500).json({ error: "Failed to delete appointment" });
+      throw error;
     }
-    return res.json({ success: true });
+  } else {
+    await pool.query("DELETE FROM appointments WHERE id = $1", [Number(req.params.id)]);
   }
-  const result = await pool.query(
-    "DELETE FROM appointments WHERE id = $1 AND (customer_id = $2 OR (SELECT role FROM users WHERE id = $2) = 'admin') RETURNING *",
-    [req.params.id, req.user.id],
-  );
-  if (result.rows.length === 0)
-    return res.status(403).json({ error: "Unauthorized or not found" });
-  res.json({ success: true });
-});
 
-app.use((err, req, res, next) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json({ error: err?.message || "Server error" });
-});
-
-app.post("/api/user/profile", checkAuth, async (req, res) => {
-  const { displayName, phoneNumber } = req.body;
-  if (!hasDatabase) {
-    const profiles = await readJson(profilesFile, []);
-    const existing = profiles.findIndex(
-      (p) => String(p.user_id) === String(req.user.id),
+  await audit(req, "appointment.delete", { resourceType: "appointment", resourceId: current.id });
+  if (!isOwner) {
+    await notify(
+      current.customer_id,
+      "appointment",
+      `Your appointment on ${current.appointment_date} at ${current.appointment_time} was cancelled by the clinic.`,
     );
-    const profile = {
-      user_id: req.user.id,
-      email: req.user.email,
-      displayName: displayName || req.user.email,
-      phoneNumber: phoneNumber || "",
-    };
-    if (existing >= 0) {
-      profiles[existing] = profile;
-    } else {
-      profiles.push(profile);
-    }
-    await writeJson(profilesFile, profiles);
-    return res.json(profile);
   }
   return res.json({ success: true });
 });
 
-app.get("/api/user/profile", checkAuth, async (req, res) => {
-  if (!hasDatabase) {
-    const profiles = await readJson(profilesFile, []);
-    const profile = profiles.find(
-      (p) => String(p.user_id) === String(req.user.id),
-    );
-    return res.json(
-      profile || {
-        user_id: req.user.id,
-        email: req.user.email,
-        displayName: req.user.email,
-        phoneNumber: "",
-      },
-    );
-  }
-  return res.json({ displayName: req.user.email, phoneNumber: "" });
+// ---------------------------------------------------------------------------
+// Own profile (patient demographics)
+// ---------------------------------------------------------------------------
+
+app.post("/api/user/profile", checkAuth, requirePermission("profile:manage-own"), async (req, res) => {
+  const { displayName, phoneNumber, dateOfBirth } = req.body || {};
+  const profile = await repo.patients.upsert(req.user.id, req.user.email, {
+    displayName: displayName || undefined,
+    phoneNumber: phoneNumber ?? undefined,
+    dateOfBirth: dateOfBirth ?? undefined,
+  });
+  await audit(req, "profile.update", { resourceType: "patient", resourceId: req.user.id });
+  return res.json(profile);
 });
+
+app.get("/api/user/profile", checkAuth, requirePermission("profile:manage-own"), async (req, res) => {
+  const profile = await repo.patients.get(req.user.id);
+  return res.json(
+    profile || {
+      user_id: req.user.id,
+      email: req.user.email,
+      displayName: req.user.email,
+      phoneNumber: "",
+      dateOfBirth: "",
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Reminders (24 hours and 1-3 hours before approved appointments)
+// ---------------------------------------------------------------------------
+
+async function markReminderFlags(id, updates) {
+  if (hasDatabase) {
+    await pool.query(
+      `UPDATE appointments SET
+         reminder_sent = reminder_sent OR $2,
+         dayof_reminder_sent = dayof_reminder_sent OR $3
+       WHERE id = $1`,
+      [Number(id), Boolean(updates.reminder_sent), Boolean(updates.dayof_reminder_sent)],
+    );
+    return;
+  }
+  // Flag merge is atomic so a booking created while reminders were being sent
+  // is not lost when the array is written back.
+  await mutateJson(appointmentsFile, [], (allAppointments) => {
+    const fresh = Array.isArray(allAppointments) ? allAppointments : [];
+    const idx = fresh.findIndex((a) => String(a.id) === String(id));
+    if (idx === -1) return {};
+    fresh[idx] = { ...fresh[idx], ...updates };
+    return { write: fresh, result: true };
+  });
+}
 
 async function checkAndSendReminders() {
   try {
-    if (!hasDatabase) {
-      const rawAppointments = await readJson(appointmentsFile, []);
-      const appointments = normalizeAppointments(rawAppointments);
-      const now = new Date();
+    const now = new Date();
+    const appointments = (await listAppointments()).filter(
+      (a) => a.status === "approved" && (!a.reminder_sent || !a.dayof_reminder_sent),
+    );
 
-      for (const apt of appointments) {
-        if (apt.status !== "approved") continue;
+    for (const apt of appointments) {
+      try {
+        const aptDate = new Date(`${apt.appointment_date}T${String(apt.appointment_time).slice(0, 5)}:00`);
+        if (isNaN(aptDate.getTime())) continue;
+        const hoursUntil = (aptDate - now) / (1000 * 60 * 60);
+        const email = apt.email || "";
+        const phoneNumber = apt.phone_number || "";
+        const updates = {};
 
-        try {
-          const aptDate = new Date(
-            `${apt.appointment_date}T${apt.appointment_time}:00`,
-          );
-          if (isNaN(aptDate.getTime())) continue;
+        const send = async (isDayOf) => {
+          let sent = false;
+          if (email && (await sendEmailReminder(email, apt, isDayOf))) sent = true;
+          if (phoneNumber && (await sendSMSReminder(phoneNumber, apt, isDayOf))) sent = true;
+          return sent;
+        };
 
-          const hoursUntil = (aptDate - now) / (1000 * 60 * 60);
-          const { sendEmailReminder, sendSMSReminder } = await import(
-            "./reminders.js"
-          );
-          const email = apt.email || "";
-          const phoneNumber = apt.phone_number || "";
-
-          let updateNeeded = false;
-          let updates = {};
-
-          // 24-hour reminder (23-25 hours before)
-          if (!apt.reminder_sent && hoursUntil > 0 && hoursUntil <= 25 && hoursUntil >= 23) {
-            let sent = false;
-            if (email) {
-              const emailSent = await sendEmailReminder(email, apt, false);
-              if (emailSent) sent = true;
-            }
-            if (phoneNumber) {
-              const smsSent = await sendSMSReminder(phoneNumber, apt, false);
-              if (smsSent) sent = true;
-            }
-            if (sent) {
-              updates.reminder_sent = true;
-              updateNeeded = true;
-              console.log(`[Reminder] 24h reminder sent for appointment ${apt.id}`);
-            }
-          }
-
-          // Day-of reminder (1-3 hours before appointment)
-          if (!apt.dayof_reminder_sent && hoursUntil > 0 && hoursUntil <= 3 && hoursUntil >= 1) {
-            let sent = false;
-            if (email) {
-              const emailSent = await sendEmailReminder(email, apt, true);
-              if (emailSent) sent = true;
-            }
-            if (phoneNumber) {
-              const smsSent = await sendSMSReminder(phoneNumber, apt, true);
-              if (smsSent) sent = true;
-            }
-            if (sent) {
-              updates.dayof_reminder_sent = true;
-              updateNeeded = true;
-              console.log(`[Reminder] Day-of reminder sent for appointment ${apt.id}`);
-            }
-          }
-
-          // Update appointment if any reminders were sent
-          if (updateNeeded) {
-            // Flag merge is atomic so a booking created while reminders were
-            // being sent is not lost when we write the array back.
-            await mutateJson(appointmentsFile, [], (allAppointments) => {
-              const fresh = Array.isArray(allAppointments)
-                ? allAppointments
-                : [];
-              const idx = fresh.findIndex(
-                (a) => String(a.id) === String(apt.id),
-              );
-              if (idx === -1) return {};
-              fresh[idx] = { ...fresh[idx], ...updates };
-              return { write: fresh, result: true };
-            });
-          }
-        } catch (error) {
-          console.error(
-            "Error sending reminders for appointment",
-            apt.id,
-            error,
-          );
+        if (!apt.reminder_sent && hoursUntil >= 23 && hoursUntil <= 25 && (await send(false))) {
+          updates.reminder_sent = true;
         }
+        if (!apt.dayof_reminder_sent && hoursUntil >= 1 && hoursUntil <= 3 && (await send(true))) {
+          updates.dayof_reminder_sent = true;
+        }
+        if (Object.keys(updates).length) {
+          await markReminderFlags(apt.id, updates);
+          console.log(`[Reminder] sent for appointment ${apt.id}`, updates);
+        }
+      } catch (error) {
+        console.error("Error sending reminders for appointment", apt.id, error);
       }
     }
   } catch (error) {
@@ -1549,30 +1570,28 @@ async function checkAndSendReminders() {
   }
 }
 
-// Run reminder check every hour
-setInterval(checkAndSendReminders, 60 * 60 * 1000);
-// Also run immediately on startup
-checkAndSendReminders();
+// ---------------------------------------------------------------------------
+// Contact form
+// ---------------------------------------------------------------------------
 
-app.get("/api/user/role", checkAuth, async (req, res) => {
-  res.json({ role: req.user.role });
-});
-
-// Contact form endpoint
 app.post("/api/contact", async (req, res) => {
-  const { name, email, subject, message } = req.body;
-  
+  const { name, email, subject, message } = req.body || {};
+
   if (!name || !email || !subject || !message) {
     return res.status(400).json({ error: "All fields are required" });
   }
+  if ([name, email, subject].some((v) => String(v).length > 200) || String(message).length > 5000) {
+    return res.status(400).json({ error: "Message is too long" });
+  }
 
+  // Everything the visitor typed is escaped before it goes into HTML.
   const emailHtml = `
     <h2>New Contact Form Submission</h2>
-    <p><strong>From:</strong> ${name} (${email})</p>
-    <p><strong>Subject:</strong> ${subject}</p>
+    <p><strong>From:</strong> ${escapeHtml(name)} (${escapeHtml(email)})</p>
+    <p><strong>Subject:</strong> ${escapeHtml(subject)}</p>
     <hr>
     <p><strong>Message:</strong></p>
-    <p>${message.replace(/\n/g, '<br>')}</p>
+    <p>${escapeHtml(message).replace(/\n/g, "<br>")}</p>
   `;
 
   const emailText = `
@@ -1584,11 +1603,18 @@ Message:
 ${message}
   `;
 
+  if (hasDatabase) {
+    await pool.query(
+      "INSERT INTO contact_messages (name, email, subject, message) VALUES ($1, $2, $3, $4)",
+      [name, email, subject, message],
+    );
+  }
+
   const result = await sendEmail(
     CONTACT_EMAIL,
-    `[SmartHealth Contact] ${subject}`,
+    `[SmartHealth Contact] ${String(subject).replace(/[\r\n]+/g, " ")}`,
     emailText,
-    emailHtml
+    emailHtml,
   );
 
   if (result.success) {
@@ -1599,209 +1625,166 @@ ${message}
   }
 });
 
-// Notification status endpoint
+// Notification channel status
 app.get("/api/notifications/status", (req, res) => {
   res.json({
     email: {
       configured: !!emailTransporter,
-      required: ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS"]
+      required: ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS"],
     },
     sms: {
       configured: !!twilioClient,
-      required: ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER"]
-    }
+      required: ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER"],
+    },
   });
 });
 
-// Doctor-specific appointments endpoint
-app.get("/api/doctor/appointments", checkAuth, async (req, res) => {
-  try {
-    console.log(`[DOCTOR APPOINTMENTS] User: ${req.user.email}, Role: ${req.user.role}, SpecialistId: ${req.user.specialistId}`);
-    
-    if (req.user.role !== "doctor" && req.user.role !== "admin") {
-      console.log(`[DOCTOR APPOINTMENTS] Access denied - role is ${req.user.role}`);
-      return res.status(403).json({ error: "Forbidden" });
-    }
-    
-    if (!req.user.specialistId && req.user.role === "doctor") {
-      console.log(`[DOCTOR APPOINTMENTS] No specialist profile linked`);
-      return res.status(400).json({ error: "No specialist profile linked to this account" });
-    }
+// ---------------------------------------------------------------------------
+// Doctor views and medical records
+// ---------------------------------------------------------------------------
 
-    const specialistId = req.user.specialistId;
-    console.log(`[DOCTOR APPOINTMENTS] Fetching appointments for specialist ID: ${specialistId}`);
-    
-    if (!hasDatabase) {
-      return res.json([]);
+// A doctor's own schedule. Appointments booked with a doctor are visible to
+// that doctor (they run the calendar), but medical records are only visible
+// for patients actively assigned to them.
+app.get(
+  "/api/doctor/appointments",
+  checkAuth,
+  requirePermission("appointments:read-assigned"),
+  async (req, res) => {
+    if (req.user.role === "admin" && req.query.specialist_id === undefined) {
+      return res.json(await listAppointments());
     }
-
-    const query = `
-      SELECT a.*, s.name as specialist_name, u.email as patient_email 
-      FROM appointments a 
-      JOIN specialists s ON a.specialist_id = s.id 
-      LEFT JOIN users u ON a.customer_id = u.id
-      WHERE a.specialist_id = $1
-      ORDER BY a.appointment_date DESC, a.appointment_time DESC
-    `;
-    const result = await pool.query(query, [specialistId]);
-    console.log(`[DOCTOR APPOINTMENTS] Found ${result.rows.length} appointments`);
-    const withNames = result.rows.map(a => ({
-      ...a,
-      patient_name: a.email || a.patient_email || a.customer_id
-    }));
-    res.json(withNames);
-  } catch (err) {
-    console.error("[DOCTOR APPOINTMENTS] Error:", err);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-// Health statistics endpoints
-app.get("/api/health-stats/:userId", checkAuth, async (req, res) => {
-  try {
-    const { userId } = req.params;
-    
-    // Only the patient themselves or doctors can view health stats
-    if (req.user.id !== userId && req.user.role !== "doctor" && req.user.role !== "admin") {
-      return res.status(403).json({ error: "Forbidden" });
+    const specialistId = req.user.role === "admin" ? req.query.specialist_id : req.user.specialistId;
+    if (!specialistId) {
+      return res.status(400).json({ error: "No doctor profile linked to this account" });
     }
-
-    if (!hasDatabase) {
-      return res.json(null);
-    }
-
-    const result = await pool.query(
-      "SELECT * FROM health_statistics WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1",
-      [userId]
+    const rows = await listAppointments({ specialistId });
+    rows.sort((a, b) =>
+      `${b.appointment_date} ${b.appointment_time}`.localeCompare(`${a.appointment_date} ${a.appointment_time}`),
     );
-    res.json(result.rows[0] || null);
-  } catch (err) {
-    console.error("[HEALTH-STATS GET] Error:", err);
-    res.status(500).json({ error: "Internal server error" });
-  }
+    return res.json(rows);
+  },
+);
+
+// Patients actively assigned to the signed-in doctor.
+app.get("/api/doctor/patients", checkAuth, requirePermission("patients:read-assigned"), async (req, res) => {
+  if (!req.user.specialistId) return res.json([]);
+  const [active, patients, users] = await Promise.all([
+    repo.assignments.list({ specialistId: req.user.specialistId, activeOnly: true }),
+    repo.patients.list(),
+    repo.users.list(),
+  ]);
+  const profileById = new Map(patients.filter((p) => p.user_id).map((p) => [String(p.user_id), p]));
+  const userById = new Map(users.map((u) => [String(u.id), u]));
+  res.json(
+    active.map((a) => {
+      const profile = profileById.get(a.patient_id);
+      const account = userById.get(a.patient_id);
+      return {
+        id: a.patient_id,
+        email: account?.email || profile?.email || a.patient_id,
+        displayName: profile?.displayName || account?.email || a.patient_id,
+        assigned_at: a.assigned_at,
+      };
+    }),
+  );
 });
 
+const RECORD_INPUT_FIELDS = [
+  "blood_pressure_systolic",
+  "blood_pressure_diastolic",
+  "heart_rate",
+  "weight",
+  "height",
+  "blood_sugar",
+  "cholesterol",
+  "sleep_hours",
+  "exercise_minutes",
+  "stress_level",
+  "last_checkup",
+  "notes",
+];
+
+// Latest medical record (kept at this path for the existing pages).
+app.get("/api/health-stats/:userId", checkAuth, async (req, res) => {
+  const { userId } = req.params;
+  if (!(await canReadPatientRecords(req.user, userId, repo))) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  const latest = await repo.records.latest(userId);
+  if (req.user.id !== userId) {
+    await audit(req, "record.read", { resourceType: "patient", resourceId: userId });
+  }
+  res.json(latest);
+});
+
+// Full history of a patient's medical record entries.
+app.get("/api/patients/:userId/records", checkAuth, async (req, res) => {
+  const { userId } = req.params;
+  if (!(await canReadPatientRecords(req.user, userId, repo))) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  const history = await repo.records.history(userId);
+  if (req.user.id !== userId) {
+    await audit(req, "record.read_history", { resourceType: "patient", resourceId: userId });
+  }
+  res.json(history);
+});
+
+// Add medical information: assigned doctors only (admins only if policy allows).
 app.post("/api/health-stats/:userId", checkAuth, async (req, res) => {
-  try {
-    const { userId } = req.params;
-    
-    // Only doctors/admins can update health stats
-    if (req.user.role !== "doctor" && req.user.role !== "admin") {
-      return res.status(403).json({ error: "Only doctors can update health statistics" });
-    }
-
-    if (!hasDatabase) {
-      return res.status(400).json({ error: "Database required" });
-    }
-
-    const {
-      blood_pressure_systolic,
-      blood_pressure_diastolic,
-      heart_rate,
-      weight,
-      height,
-      blood_sugar,
-      cholesterol,
-      sleep_hours,
-      exercise_minutes,
-      stress_level,
-      last_checkup,
-      notes
-    } = req.body;
-
-    // Check if record exists
-    const existing = await pool.query("SELECT id FROM health_statistics WHERE user_id = $1", [userId]);
-    
-    if (existing.rows.length > 0) {
-      // Update existing
-      await pool.query(`
-        UPDATE health_statistics SET
-          blood_pressure_systolic = COALESCE($1, blood_pressure_systolic),
-          blood_pressure_diastolic = COALESCE($2, blood_pressure_diastolic),
-          heart_rate = COALESCE($3, heart_rate),
-          weight = COALESCE($4, weight),
-          height = COALESCE($5, height),
-          blood_sugar = COALESCE($6, blood_sugar),
-          cholesterol = COALESCE($7, cholesterol),
-          sleep_hours = COALESCE($8, sleep_hours),
-          exercise_minutes = COALESCE($9, exercise_minutes),
-          stress_level = COALESCE($10, stress_level),
-          last_checkup = COALESCE($11, last_checkup),
-          notes = COALESCE($12, notes),
-          updated_at = CURRENT_TIMESTAMP,
-          updated_by = $13
-        WHERE user_id = $14
-      `, [
-        blood_pressure_systolic, blood_pressure_diastolic, heart_rate,
-        weight, height, blood_sugar, cholesterol, sleep_hours,
-        exercise_minutes, stress_level, last_checkup, notes,
-        req.user.email, userId
-      ]);
-    } else {
-      // Insert new
-      await pool.query(`
-        INSERT INTO health_statistics (
-          user_id, blood_pressure_systolic, blood_pressure_diastolic, heart_rate,
-          weight, height, blood_sugar, cholesterol, sleep_hours,
-          exercise_minutes, stress_level, last_checkup, notes, updated_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-      `, [
-        userId, blood_pressure_systolic, blood_pressure_diastolic, heart_rate,
-        weight, height, blood_sugar, cholesterol, sleep_hours,
-        exercise_minutes, stress_level, last_checkup, notes, req.user.email
-      ]);
-    }
-
-    res.json({ success: true });
-  } catch (err) {
-    console.error("[HEALTH-STATS POST] Error:", err);
-    res.status(500).json({ error: "Internal server error" });
+  const { userId } = req.params;
+  if (!(await canWritePatientRecords(req.user, userId, repo))) {
+    return res.status(403).json({ error: "Only a doctor assigned to this patient can update their medical record" });
   }
+  const fields = {};
+  for (const key of RECORD_INPUT_FIELDS) {
+    if (req.body?.[key] !== undefined) fields[key] = req.body[key];
+  }
+  const saved = await repo.records.add(userId, fields, req.user.email);
+  await audit(req, "record.write", {
+    resourceType: "patient",
+    resourceId: userId,
+    details: { fields: Object.keys(fields) },
+  });
+  await notify(userId, "record", "Your doctor updated your health record.");
+  res.json({ success: true, record: saved });
 });
 
-// Get patient list for doctors
-app.get("/api/doctor/patients", checkAuth, async (req, res) => {
-  try {
-    if (req.user.role !== "doctor" && req.user.role !== "admin") {
-      return res.status(403).json({ error: "Forbidden" });
-    }
-
-    if (!hasDatabase) {
-      return res.json([]);
-    }
-
-    // Get unique patients who have appointments with this doctor
-    const query = `
-      SELECT DISTINCT a.customer_id, a.email as patient_email, u.email as user_email
-      FROM appointments a
-      LEFT JOIN users u ON a.customer_id = u.id
-      WHERE a.specialist_id = $1
-    `;
-    const result = await pool.query(query, [req.user.specialistId]);
-    
-    const patients = result.rows.map(r => ({
-      id: r.customer_id,
-      email: r.patient_email || r.user_email || r.customer_id
-    }));
-    
-    res.json(patients);
-  } catch (err) {
-    console.error("[DOCTOR PATIENTS] Error:", err);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-// Container/orchestrator healthcheck. Reports which storage backend is live.
 app.get("/api/health", (req, res) => {
   const status = storageStatus();
-  res.json({ ok: !status.redisConfigured || isRedisEnabled(), ...status });
+  res.json({
+    ok: !status.redisConfigured || isRedisEnabled(),
+    ...status,
+    backend: hasDatabase ? "postgres" : status.backend,
+    authConfigured: Boolean(authProjectId),
+  });
 });
 
-// Serve static files and SPA catch-all AFTER all API routes
-app.use(express.static(path.join(__dirname, "../dist")));
-app.get("*", (req, res) => {
-  res.sendFile(path.join(__dirname, "../dist/index.html"));
+// Serve the built SPA after all API routes. Set SERVE_STATIC=false when the
+// front end is hosted elsewhere (Vercel, Netlify, Firebase Hosting).
+if (process.env.SERVE_STATIC !== "false") {
+  app.use(express.static(path.join(__dirname, "../dist")));
+  app.get(/^\/(?!api\/).*/, (req, res) => {
+    res.sendFile(path.join(__dirname, "../dist/index.html"));
+  });
+}
+
+app.use("/api", (req, res) => {
+  res.status(404).json({ error: "Not found" });
 });
+
+// Last: turns any error thrown by a route into a JSON 500.
+app.use((err, req, res, next) => {
+  console.error("Unhandled error:", err);
+  if (res.headersSent) return next(err);
+  if (err?.type === "entity.parse.failed") return res.status(400).json({ error: "Invalid JSON body" });
+  res.status(500).json({ error: "Server error" });
+});
+
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
 
 // Refuse to start when Redis is configured but unreachable: silently falling
 // back to container-local files would mean accepting writes that vanish on the
@@ -1818,6 +1801,24 @@ try {
   process.exit(1);
 }
 
+if (hasDatabase) {
+  try {
+    const schema = await fs.readFile(path.join(__dirname, "schema.sql"), "utf8");
+    await pool.query(schema);
+    console.log("[db] schema is up to date");
+  } catch (error) {
+    console.error("[db] could not apply schema.sql:", error.message);
+    process.exit(1);
+  }
+}
+
+// Reminders and session cleanup start only once storage is ready.
+const reminderTimer = setInterval(checkAndSendReminders, 60 * 60 * 1000);
+const sessionTimer = setInterval(() => sessions.prune().catch(() => {}), 15 * 60 * 1000);
+reminderTimer.unref?.();
+sessionTimer.unref?.();
+checkAndSendReminders();
+
 const server = app.listen(PORT, "0.0.0.0", () =>
   console.log(`✅ Server running on http://0.0.0.0:${PORT}`),
 );
@@ -1827,6 +1828,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
     console.log(`[shutdown] ${signal} received, closing connections`);
     server.close();
     await closeStore();
+    if (pool) await pool.end().catch(() => {});
     process.exit(0);
   });
 }

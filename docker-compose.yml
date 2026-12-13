@@ -30,6 +30,18 @@ services:
       # Postgres stays available but off by default; Redis is the datastore.
       USE_DATABASE: ${USE_DATABASE:-false}
       DATABASE_URL: ${DATABASE_URL:-}
+      # Server-side sign-in check: must match the Firebase project.
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-${VITE_FIREBASE_PROJECT_ID:-}}
+      # Sessions. Keep COOKIE_SECURE=true and serve over HTTPS in production;
+      # set it to false only when testing over plain http on a non-localhost address.
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-30}
+      SESSION_ABSOLUTE_HOURS: ${SESSION_ABSOLUTE_HOURS:-8}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      # Access policy (see README, "Roles and permissions")
+      ADMIN_CAN_VIEW_PATIENT_RECORDS: ${ADMIN_CAN_VIEW_PATIENT_RECORDS:-true}
+      ADMIN_CAN_EDIT_MEDICAL_RECORDS: ${ADMIN_CAN_EDIT_MEDICAL_RECORDS:-false}
+      AUDIT_LOG_ADMINS: ${AUDIT_LOG_ADMINS:-}
       # Notifications (optional)
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-}

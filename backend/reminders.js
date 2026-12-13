@@ -1,10 +1,11 @@
 import nodemailer from 'nodemailer';
 import twilio from 'twilio';
+import { escapeHtml } from './html.js';
 
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
   port: parseInt(process.env.SMTP_PORT || '587'),
-  secure: false,
+  secure: process.env.SMTP_PORT === '465',
   auth: {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
@@ -40,26 +41,26 @@ export async function sendEmailReminder(to, appointment, isDayOf = false) {
             <table style="width: 100%; border-collapse: collapse;">
               <tr>
                 <td style="padding: 8px 0; font-weight: bold; width: 120px;">Doctor:</td>
-                <td style="padding: 8px 0;">${appointment.specialist_name}</td>
+                <td style="padding: 8px 0;">${escapeHtml(appointment.specialist_name)}</td>
               </tr>
               <tr>
                 <td style="padding: 8px 0; font-weight: bold;">Date:</td>
-                <td style="padding: 8px 0;">${appointment.appointment_date}</td>
+                <td style="padding: 8px 0;">${escapeHtml(appointment.appointment_date)}</td>
               </tr>
               <tr>
                 <td style="padding: 8px 0; font-weight: bold;">Time:</td>
-                <td style="padding: 8px 0;">${appointment.appointment_time}${appointment.appointment_end_time ? ` - ${appointment.appointment_end_time}` : ''}</td>
+                <td style="padding: 8px 0;">${escapeHtml(appointment.appointment_time)}${appointment.appointment_end_time ? ` - ${escapeHtml(appointment.appointment_end_time)}` : ''}</td>
               </tr>
               ${appointment.notes ? `
               <tr>
                 <td style="padding: 8px 0; font-weight: bold;">Your Notes:</td>
-                <td style="padding: 8px 0;">${appointment.notes}</td>
+                <td style="padding: 8px 0;">${escapeHtml(appointment.notes)}</td>
               </tr>
               ` : ''}
               ${appointment.description ? `
               <tr>
                 <td style="padding: 8px 0; font-weight: bold;">Description:</td>
-                <td style="padding: 8px 0;">${appointment.description}</td>
+                <td style="padding: 8px 0;">${escapeHtml(appointment.description)}</td>
               </tr>
               ` : ''}
             </table>

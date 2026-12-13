@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from 'react';
+import { apiFetch } from '../api';
+import Notifications from '../components/Notifications';
 
 export default function DoctorDashboard({ user }) {
   const [appointments, setAppointments] = useState([]);
@@ -33,9 +35,7 @@ export default function DoctorDashboard({ user }) {
 
   const fetchAppointments = async () => {
     try {
-      const res = await fetch('/api/doctor/appointments', {
-        headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
-      });
+      const res = await apiFetch('/api/doctor/appointments');
       const data = await res.json();
       setAppointments(Array.isArray(data) ? data : []);
     } catch (err) {
@@ -47,9 +47,7 @@ export default function DoctorDashboard({ user }) {
 
   const fetchPatients = async () => {
     try {
-      const res = await fetch('/api/doctor/patients', {
-        headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
-      });
+      const res = await apiFetch('/api/doctor/patients');
       const data = await res.json();
       setPatients(Array.isArray(data) ? data : []);
     } catch (err) {
@@ -59,10 +57,9 @@ export default function DoctorDashboard({ user }) {
 
   const fetchPatientStats = async (patientId) => {
     try {
-      const res = await fetch(`/api/health-stats/${patientId}`, {
-        headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
-      });
-      const data = await res.json();
+      const res = await apiFetch(`/api/health-stats/${patientId}`);
+      // 403 means this patient is not assigned to you: show no record.
+      const data = res.ok ? await res.json() : null;
       setPatientStats(data);
       if (data) {
         setStatsForm({
@@ -88,12 +85,10 @@ export default function DoctorDashboard({ user }) {
   const savePatientStats = async () => {
     if (!selectedPatient) return;
     try {
-      const res = await fetch(`/api/health-stats/${selectedPatient.id}`, {
+      const res = await apiFetch(`/api/health-stats/${selectedPatient.id}`, {
         method: 'POST',
         headers: { 
-          'Content-Type': 'application/json',
-          'x-user-id': user.uid, 
-          'x-user-email': user.email 
+          'Content-Type': 'application/json' 
         },
         body: JSON.stringify(statsForm)
       });
@@ -101,6 +96,9 @@ export default function DoctorDashboard({ user }) {
         alert('Health statistics saved successfully!');
         setEditingStats(false);
         fetchPatientStats(selectedPatient.id);
+      } else {
+        const body = await res.json().catch(() => ({}));
+        alert(body.error || 'Failed to save statistics');
       }
     } catch (err) {
       console.error('Error saving stats:', err);
@@ -113,11 +111,9 @@ export default function DoctorDashboard({ user }) {
     // Fetch patient stats for this appointment
     if (apt.customer_id) {
       try {
-        const res = await fetch(`/api/health-stats/${apt.customer_id}`, {
-          headers: { 'x-user-id': user.uid, 'x-user-email': user.email }
-        });
-        const data = await res.json();
-        setAppointmentPatientStats(data);
+        const res = await apiFetch(`/api/health-stats/${apt.customer_id}`);
+        // Records are only shown for patients assigned to this doctor.
+        setAppointmentPatientStats(res.ok ? await res.json() : null);
       } catch (err) {
         setAppointmentPatientStats(null);
       }
@@ -126,12 +122,10 @@ export default function DoctorDashboard({ user }) {
 
   const updateAppointmentStatus = async (appointmentId, newStatus) => {
     try {
-      const res = await fetch(`/api/appointments/${appointmentId}`, {
+      const res = await apiFetch(`/api/appointments/${appointmentId}`, {
         method: 'PATCH',
         headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': user.uid,
-          'x-user-email': user.email
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ status: newStatus })
       });
@@ -212,6 +206,7 @@ export default function DoctorDashboard({ user }) {
     <div className="dashboard" style={{ padding: '2rem', maxWidth: '1200px', margin: '0 auto' }}>
       <h1>Doctor Dashboard</h1>
       <p style={{ color: 'var(--text-muted)', marginBottom: '2rem' }}>Welcome, Dr. {user.email}</p>
+      <Notifications />
 
       <div style={{ display: 'flex', gap: '1rem', marginBottom: '2rem' }}>
         <button 
@@ -437,7 +432,7 @@ export default function DoctorDashboard({ user }) {
                     </div>
                   ) : (
                     <p style={{ color: 'var(--text-muted)', padding: '1rem', backgroundColor: 'var(--bg-secondary)', borderRadius: '6px' }}>
-                      No health statistics recorded for this patient yet.
+                      No health record to show. Either none is recorded yet, or this patient is not assigned to you.
                     </p>
                   )}
                 </div>
@@ -480,7 +475,7 @@ export default function DoctorDashboard({ user }) {
           <div className="card" style={{ padding: '1rem' }}>
             <h3>My Patients</h3>
             {patients.length === 0 ? (
-              <p style={{ color: 'var(--text-muted)' }}>No patients yet</p>
+              <p style={{ color: 'var(--text-muted)' }}>No patients assigned to you yet. An admin assigns patients from the Admin Dashboard.</p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
                 {patients.map(patient => (
@@ -501,7 +496,7 @@ export default function DoctorDashboard({ user }) {
                       cursor: 'pointer'
                     }}
                   >
-                    {patient.email}
+                    {patient.displayName || patient.email}
                   </button>
                 ))}
               </div>
